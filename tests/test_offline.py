@@ -308,17 +308,21 @@ def test_rank_models_puts_originals_before_quantized_copies():
         {"id": "mlx-community/Q-27B-4bit", "downloads": 5_000, "tags": ["mlx", "base_model:quantized:Q/Q-27B"]},
         {"id": "someone/Q-27B-tuned", "downloads": 4_000, "tags": ["base_model:finetune:Q/Q-27B"]},
         {"id": "Q/Q-27B", "downloads": 1_000, "tags": ["transformers"]},
+        {"id": "Q/Q-2T", "downloads": 10, "tags": ["transformers"]},
+        {"id": "nobody/Q-merge", "downloads": 3_000, "tags": ["transformers"]},
     ]
-    hits = rank_models(items, 4)
+    hits = rank_models(items, 6)
     assert [h.id for h in hits] == [
         "model:Q/Q-27B",
+        "model:Q/Q-2T",  # same org as an original, though nothing builds on it
+        "model:nobody/Q-merge",
         "model:someone/Q-27B-tuned",
         "model:unsloth/Q-27B-GGUF",
         "model:mlx-community/Q-27B-4bit",
     ]
     assert "base model of 3 matching repos" in hits[0].line
-    assert "finetune of Q/Q-27B" in hits[1].line
-    assert "not training" in hits[2].line
+    assert "finetune of Q/Q-27B" in hits[3].line
+    assert "not training" in hits[4].line
     assert len(rank_models(items, 2)) == 2
 
 

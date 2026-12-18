@@ -55,12 +55,26 @@ def _base_models(tags: list[str]) -> tuple[str | None, str | None]:
     return rel, base
 
 
+def original_orgs(items: list[dict], top: int = 2) -> list[str]:
+    """Organizations owning the repos that other results are built on, most-referenced first."""
+    ids = {it["id"] for it in items}
+    count: dict[str, int] = {}
+    for it in items:
+        base = _base_models(it.get("tags") or [])[1]
+        if base and base in ids and "/" in base:
+            org = base.split("/")[0]
+            count[org] = count.get(org, 0) + 1
+    return sorted(count, key=lambda o: -count[o])[:top]
+
+
 def rank_models(items: list[dict], limit: int) -> list[HubHit]:
     """Originals first, then fine-tunes, then quantized copies; downloads order within each group.
 
     Sorting by downloads alone puts repackaged GGUF/MLX copies above the checkpoint they come from
     (unsloth/Qwen3.8-27B-GGUF above Qwen/Qwen3.8-27B), and those cannot be fine-tuned. A repo the
-    other results name as their base model, and that has no base model itself, is an original.
+    other results name as their base model, and that has no base model itself, is an original;
+    so is any other repo without a base model from the same organization (Qwen/Qwen3.8-2.4T-A95B
+    next to Qwen/Qwen3.8-27B, even when nothing in the results is built on it).
     """
     info = {}
     refs: dict[str, int] = {}
@@ -71,6 +85,8 @@ def rank_models(items: list[dict], limit: int) -> list[HubHit]:
         info[it["id"]] = (rel, base, quant)
         if base:
             refs[base] = refs.get(base, 0) + 1
+
+    orgs = original_orgs(items)
 
     def line(it: dict) -> str:
         rel, base, quant = info[it["id"]]
@@ -91,7 +107,7 @@ def rank_models(items: list[dict], limit: int) -> list[HubHit]:
         rel, base, quant = info[it["id"]]
         if quant:
             return 3
-        if not base and refs.get(it["id"]):
+        if not base and (refs.get(it["id"]) or it["id"].split("/")[0] in orgs):
             return 0
         return 2 if base else 1
 
@@ -118,6 +134,11 @@ def _search_kind(kind: str, query: str, limit: int) -> HubResult:
             n = max(limit, MODEL_POOL)
             fields = "".join(f"&expand[]={f}" for f in ("downloads", "likes", "pipeline_tag", "tags"))
             data, hdrs = net.get_json(f"/api/models?search={q}&limit={n}&sort=downloads{fields}", timeout=30, auth=True)
+            seen = {it["id"] for it in data}
+            for org in original_orgs(data):  # the originals' siblings, even when nothing builds on them
+                url = f"/api/models?author={urllib.parse.quote(org)}&search={q}&limit=50&sort=downloads{fields}"
+                data += [it for it in net.get_json(url, timeout=30, auth=True)[0] if it["id"] not in seen]
+                seen = {it["id"] for it in data}
             more = len(data) > limit or 'rel="next"' in hdrs.get("link", "")
             return HubResult(kind, rank_models(data, limit), more)
         data, hdrs = net.get_json(f"/api/{kind}?search={q}&limit={limit}&sort=downloads", timeout=30, auth=True)
