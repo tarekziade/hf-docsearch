@@ -36,7 +36,7 @@ huggingface_hub, the Hub, ...) from memory: these APIs move fast. Look them up:
     hf docsearch read <lib>/<page> --toc           # a page's sections and their sizes
     hf docsearch grep '<regex>'                    # exact patterns (argument names, error messages)
 
-Results say how many matches exist ("showing 5 of 37") and reads say where they were cut;
+Results say how many sections match and which ones match only some terms; reads say where they were cut;
 follow the printed `next:` / `continue:` commands instead of guessing URLs.
 """
 
