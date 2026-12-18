@@ -252,3 +252,16 @@ def test_grep_reports_section_ids_and_counts(db):
     assert h.ref == "sft_trainer#train-adapters-with-peft" and "LoraConfig" in h.line
     res = grep(db, re.compile(r"^##"), ["trl@v1.20.0"], limit=2)
     assert res.total > 2 and len(res.hits) == 2  # counted past the page
+
+
+def test_fix_doc_urls_rewrites_foreign_docs_id():
+    pages = [
+        parse.PageRef("I", "https://huggingface.co/docs/optimum.intel/main/installation.md", "installation", "", "")
+    ]
+    fixed, full = index.fix_doc_urls(
+        "optimum-intel", pages, "https://huggingface.co/docs/optimum.intel/main/llms-full.txt"
+    )
+    assert fixed[0].url == "https://huggingface.co/docs/optimum-intel/main/installation.md"
+    assert full == "https://huggingface.co/docs/optimum-intel/main/llms-full.txt"
+    ok = [parse.PageRef("T", "https://huggingface.co/docs/trl/v1.20.0/index.md", "index", "", "")]
+    assert index.fix_doc_urls("trl", ok, None)[0][0].url.endswith("/trl/v1.20.0/index.md")

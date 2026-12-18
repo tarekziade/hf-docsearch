@@ -407,8 +407,12 @@ def cmd_export(args) -> int:
         print(f"note: {n}", file=sys.stderr)
     entries = {}
     for r in resolved:
-        if db.execute("SELECT 1 FROM libs WHERE key=?", (r.key,)).fetchone() is None:
+        row = db.execute("SELECT pages FROM libs WHERE key=?", (r.key,)).fetchone()
+        if row is None:
             continue  # failed to index; reported in notes
+        if not row["pages"]:
+            print(f"note: {r.key}: 0 pages fetched; not published", file=sys.stderr)
+            continue  # an empty shard would look like a valid, empty index to clients
         entries[r.key] = e = shards.export(db, r.key, out)
         print(f"{r.key:<36} {e['pages']:>5} pages  {e['size'] / 1e6:6.2f} MB  {e['sha256'][:12]}")
     previous = {}

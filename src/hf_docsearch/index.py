@@ -182,11 +182,26 @@ def ensure(db: sqlite3.Connection, r: Resolved, refresh: bool = False, use_shard
     build(db, r, etag=row["etag"] if row and not refresh else None)
 
 
+def fix_doc_urls(lib: str, pages: list, full_url: str | None) -> tuple[list, str | None]:
+    """Some llms.txt link pages under another docs id (optimum-intel lists /docs/optimum.intel/…, which 404s).
+
+    Rewrite them to the id the docs are served under, and say so.
+    """
+    bad = re.compile(r"^(https://huggingface\.co/docs/)(?!" + re.escape(lib) + r"/)[^/]+/")
+    if not any(bad.match(p.url) for p in pages):
+        return pages, full_url
+    log(f"hf-docsearch:   {lib}'s llms.txt links pages under another docs id; rewriting them to /docs/{lib}/")
+    for p in pages:
+        p.url = bad.sub(rf"\g<1>{lib}/", p.url)
+    return pages, (bad.sub(rf"\g<1>{lib}/", full_url) if full_url else None)
+
+
 def build(db: sqlite3.Connection, r: Resolved, etag: str | None = None) -> None:
     base = f"/docs/{r.lib}" + ("" if r.version == "latest" else f"/{r.version}")
     t0 = time.time()
     log(f"hf-docsearch: indexing {r.label} from huggingface.co/docs …")
     pages, _, full_url = parse_llms_txt(net.get_text(f"{base}/llms.txt"))
+    pages, full_url = fix_doc_urls(r.lib, pages, full_url)
     urls = {p.url for p in pages}
     texts: dict[str, str] = {}
     source = "pages"
@@ -194,7 +209,7 @@ def build(db: sqlite3.Connection, r: Resolved, etag: str | None = None) -> None:
     try:
         body, hdrs = net.get(full_url or f"{base}/llms-full.txt", timeout=600, etag=etag)
         texts = split_llms_full(body.decode("utf-8", errors="replace"), urls)
-        source = "llms-full"
+        source = "llms-full" if texts else "pages"
         new_etag = hdrs.get("etag")
     except net.NotModified:
         touch(db, r.key)
@@ -217,6 +232,8 @@ def build(db: sqlite3.Connection, r: Resolved, etag: str | None = None) -> None:
                 if t is not None:
                     texts[u] = t
 
+    if missing and source == "llms-full":
+        source = "llms-full+pages"
     n = store(db, r, pages, texts, source, etag=new_etag)
     log(f"hf-docsearch:   {n}/{len(pages)} pages from {source} in {time.time() - t0:.1f}s")
     if n < len(pages):
