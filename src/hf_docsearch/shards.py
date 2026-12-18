@@ -7,6 +7,9 @@ pair, so a client pulls only the libraries its project uses:
     manifest.json                          {"format": 1, "shards": {"trl@v1.20.0": {...}}}
     shards/<lib>/<version>.jsonl.gz        header line, then one JSON page per line
 
+A page may carry "vecs": base64 of one embed.RECORD per section, in section order, when the
+header's "embed" names the model the client uses (embed.TAG). Older clients ignore both.
+
 A shard holds the pages' exact Markdown, not a SQLite file: sectioning and FTS indexing take
 under a second even for transformers, while downloading its 30 MB llms-full.txt from the docs
 server takes ~30 s. The gzipped shard is ~5 MB. Shards are written deterministically (gzip
@@ -18,6 +21,7 @@ sha256 are checked against the manifest before anything is parsed.
 
 from __future__ import annotations
 
+import base64
 import gzip
 import hashlib
 import io
@@ -27,7 +31,7 @@ import sqlite3
 import time
 from pathlib import Path
 
-from . import net
+from . import embed, net
 from .parse import PageRef
 
 FORMAT = 1
@@ -98,8 +102,11 @@ class BadShard(Exception):
     pass
 
 
-def fetch(entry: dict) -> tuple[list[PageRef], dict[str, str], str]:
-    """Download, verify and parse one shard. Returns (pages, url -> markdown, original source)."""
+Decoded = tuple[list[PageRef], dict[str, str], str, dict[str, list[bytes]]]
+
+
+def fetch(entry: dict) -> Decoded:
+    """Download, verify and parse one shard: (pages, url -> markdown, original source, url -> vectors)."""
     b = base()
     if b is None:
         raise BadShard("no bucket configured")
@@ -109,14 +116,15 @@ def fetch(entry: dict) -> tuple[list[PageRef], dict[str, str], str]:
     return decode(body)
 
 
-def decode(body: bytes) -> tuple[list[PageRef], dict[str, str], str]:
+def decode(body: bytes) -> Decoded:
     lines = gzip.decompress(body).decode("utf-8").splitlines()
     if not lines:
         raise BadShard("empty shard")
     header = json.loads(lines[0])
     if header.get("format") != FORMAT:
         raise BadShard(f"unsupported shard format {header.get('format')!r}")
-    pages, texts = [], {}
+    pages, texts, vecs = [], {}, {}
+    use_vecs = header.get("embed") == embed.TAG
     for ln in lines[1:]:
         d = json.loads(ln)
         fields = ("path", "title", "url", "summary", "group", "md")
@@ -124,7 +132,12 @@ def decode(body: bytes) -> tuple[list[PageRef], dict[str, str], str]:
             raise BadShard("malformed page record")
         pages.append(PageRef(d["title"], d["url"], d["path"], d["summary"], d["group"]))
         texts[d["url"]] = d["md"]
-    return pages, texts, str(header.get("source", "shard"))
+        if use_vecs and isinstance(d.get("vecs"), str):
+            raw = base64.b64decode(d["vecs"], validate=True)
+            if len(raw) % embed.RECORD:
+                raise BadShard("malformed vectors")
+            vecs[d["url"]] = [raw[i : i + embed.RECORD] for i in range(0, len(raw), embed.RECORD)]
+    return pages, texts, str(header.get("source", "shard")), vecs
 
 
 # ---------------------------------------------------------------- publisher
@@ -132,17 +145,23 @@ def decode(body: bytes) -> tuple[list[PageRef], dict[str, str], str]:
 
 def encode(db: sqlite3.Connection, key: str) -> tuple[bytes, int]:
     lib_row = db.execute("SELECT * FROM libs WHERE key=?", (key,)).fetchone()
-    lines = [json.dumps({"format": FORMAT, "key": key, "source": lib_row["source"]}, sort_keys=True)]
+    with_vecs = db.execute("SELECT 1 FROM vecs WHERE key=? LIMIT 1", (key,)).fetchone() is not None
+    header = {"format": FORMAT, "key": key, "source": lib_row["source"]}
+    if with_vecs:
+        header["embed"] = embed.TAG
+    lines = [json.dumps(header, sort_keys=True)]
     n = 0
     for p in db.execute("SELECT * FROM pages WHERE key=? ORDER BY id", (key,)):
         n += 1
-        lines.append(
-            json.dumps(
-                {"path": p["path"], "title": p["title"], "url": p["url"], "summary": p["summary"],
-                 "group": p["grp"], "md": p["md"]},
-                ensure_ascii=False, sort_keys=True,
+        rec = {"path": p["path"], "title": p["title"], "url": p["url"], "summary": p["summary"],
+               "group": p["grp"], "md": p["md"]}  # fmt: skip
+        if with_vecs:
+            rows = db.execute(
+                "SELECT v.v FROM sections s LEFT JOIN vecs v ON v.section_id = s.id WHERE s.page_id=? ORDER BY s.id",
+                (p["id"],),
             )
-        )  # fmt: skip
+            rec["vecs"] = base64.b64encode(b"".join(r[0] or bytes(embed.RECORD) for r in rows)).decode("ascii")
+        lines.append(json.dumps(rec, ensure_ascii=False, sort_keys=True))
     buf = io.BytesIO()
     with gzip.GzipFile(fileobj=buf, mode="wb", compresslevel=9, mtime=0) as gz:  # mtime 0: same input, same bytes
         gz.write(("\n".join(lines) + "\n").encode("utf-8"))
@@ -156,8 +175,11 @@ def export(db: sqlite3.Connection, key: str, out: Path) -> dict:
     path = out / rel
     path.parent.mkdir(parents=True, exist_ok=True)
     path.write_bytes(body)
-    return {"file": rel, "sha256": hashlib.sha256(body).hexdigest(), "size": len(body), "pages": n,
-            "built_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())}  # fmt: skip
+    e = {"file": rel, "sha256": hashlib.sha256(body).hexdigest(), "size": len(body), "pages": n,
+         "built_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())}  # fmt: skip
+    if db.execute("SELECT 1 FROM vecs WHERE key=? LIMIT 1", (key,)).fetchone():
+        e["embed"] = embed.TAG
+    return e
 
 
 def write_manifest(out: Path, entries: dict[str, dict], previous: dict) -> dict:

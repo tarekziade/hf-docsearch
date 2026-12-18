@@ -19,11 +19,11 @@ import time
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 
-from . import net, shards
+from . import embed, net, shards
 from .parse import clean_page, parse_llms_txt, sections, split_llms_full
 
 DAY = 24 * 3600
-SCHEMA_VERSION = 2
+SCHEMA_VERSION = 3
 
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS meta (k TEXT PRIMARY KEY, v TEXT);
@@ -43,6 +43,10 @@ CREATE TABLE IF NOT EXISTS sections (
     start INTEGER, leaf_end INTEGER, end_ INTEGER
 );
 CREATE INDEX IF NOT EXISTS sections_page ON sections(page_id);
+CREATE TABLE IF NOT EXISTS vecs (     -- embed.py: one quantized vector per section
+    section_id INTEGER PRIMARY KEY, key TEXT, v BLOB
+);
+CREATE INDEX IF NOT EXISTS vecs_key ON vecs(key);
 CREATE VIRTUAL TABLE IF NOT EXISTS fts USING fts5(
     key UNINDEXED, heading, body, tokenize = 'porter unicode61'
 );
@@ -173,8 +177,8 @@ def ensure(db: sqlite3.Connection, r: Resolved, refresh: bool = False, use_shard
         t0 = time.time()
         log(f"hf-docsearch: indexing {r.label} from the prebuilt index ({entry['size'] / 1e6:.1f} MB) …")
         try:
-            pages, texts, source = shards.fetch(entry)
-            n = store(db, r, pages, texts, f"shard:{source}", sha256=entry["sha256"])
+            pages, texts, source, vecs = shards.fetch(entry)
+            n = store(db, r, pages, texts, f"shard:{source}", sha256=entry["sha256"], vecs=vecs)
             log(f"hf-docsearch:   {n} pages in {time.time() - t0:.1f}s")
             return
         except Exception as e:  # noqa: BLE001 - fall back to the docs server, say why
@@ -249,7 +253,12 @@ def store(
     source: str,
     sha256: str | None = None,
     etag: str | None = None,
+    vecs: dict[str, list[bytes]] | None = None,
 ) -> int:
+    """Replace one library's pages. `vecs` (url -> one record per section, from a shard) is used when
+    it lines up with the sections; otherwise vectors are computed here if numpy is available."""
+    pending: list[tuple[int, str]] = []  # (section id, text) still needing a vector
+    ready: list[tuple[int, bytes]] = []
     with db:
         old = [row["id"] for row in db.execute("SELECT id FROM pages WHERE key=?", (r.key,))]
         if old:
@@ -259,6 +268,7 @@ def store(
                 chunk = sids[i : i + 900]
                 db.execute(f"DELETE FROM fts WHERE rowid IN ({','.join('?' * len(chunk))})", chunk)
             db.execute(f"DELETE FROM sections WHERE page_id IN ({q})", old)
+            db.execute("DELETE FROM vecs WHERE key=?", (r.key,))
             db.execute("DELETE FROM pages WHERE key=?", (r.key,))
         n = 0
         for p in pages:
@@ -271,7 +281,11 @@ def store(
                 (r.key, p.path, p.title, p.url, p.summary, p.group, md),
             )
             pid = cur.lastrowid
-            for s in sections(md):
+            secs = sections(md)
+            pv = (vecs or {}).get(p.url)
+            if pv is not None and len(pv) != len(secs):
+                pv = None  # sectioning changed since the shard was built: recompute
+            for j, s in enumerate(secs):
                 heading = " ".join(x for x in (p.title, s.path) if x)
                 cur = db.execute(
                     "INSERT INTO sections (page_id, anchor, title, level, hpath, start, leaf_end, end_)"
@@ -282,11 +296,36 @@ def store(
                     "INSERT INTO fts (rowid, key, heading, body) VALUES (?,?,?,?)",
                     (cur.lastrowid, r.key, heading, md[s.start : s.leaf_end]),
                 )
+                if pv is not None:
+                    if pv[j] != bytes(embed.RECORD):  # all zeros: no known token
+                        ready.append((cur.lastrowid, pv[j]))
+                else:
+                    pending.append((cur.lastrowid, embed.section_text(s.path, md[s.start : s.leaf_end])))
+        if pending:
+            ready += _compute_vectors(r, pending)
+        db.executemany("INSERT INTO vecs VALUES (?,?,?)", [(sid, r.key, v) for sid, v in ready])
         db.execute(
             "INSERT OR REPLACE INTO libs VALUES (?,?,?,?,?,?,?,?)",
             (r.key, r.lib, r.version, time.time(), n, source, sha256, etag),
         )
     return n
+
+
+def _compute_vectors(r: Resolved, pending: list[tuple[int, str]]) -> list[tuple[int, bytes]]:
+    if not embed.has_numpy():
+        log(f"hf-docsearch:   no vectors for {len(pending)} sections of {r.label} (install numpy to compute them);"
+            " search there matches words only")  # fmt: skip
+        return []
+    try:
+        recs = embed.model().embed_many([t for _, t in pending])
+    except Exception as e:  # noqa: BLE001 - meaning search is an addition, never a requirement
+        log(f"hf-docsearch:   could not compute vectors ({type(e).__name__}: {e}); search matches words only")
+        return []
+    return [(sid, v) for (sid, _), v in zip(pending, recs, strict=True) if v is not None]
+
+
+def vector_count(db: sqlite3.Connection, key: str) -> int:
+    return db.execute("SELECT count(*) FROM vecs WHERE key=?", (key,)).fetchone()[0]
 
 
 def available_libs() -> list[dict]:

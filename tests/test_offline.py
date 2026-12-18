@@ -124,6 +124,7 @@ def test_detect_env_none(tmp_path, monkeypatch):
 @pytest.fixture
 def db(tmp_path, monkeypatch):
     monkeypatch.setenv("HF_DOCSEARCH_CACHE", str(tmp_path / "cache"))
+    monkeypatch.setattr(index.embed, "has_numpy", lambda: False)  # never download the real model in tests
     d = index.connect()
     r = Resolved("trl", "v1.20.0", "1.20.0", "v1.20.0")
     url = "https://huggingface.co/docs/trl/v1.20.0/sft_trainer.md"
@@ -191,7 +192,7 @@ def test_shard_roundtrip_is_deterministic(db, tmp_path):
     a = shards.export(db, "trl@v1.20.0", tmp_path / "a")
     b = shards.export(db, "trl@v1.20.0", tmp_path / "b")
     assert a["sha256"] == b["sha256"] and a["pages"] == 2
-    pages, texts, source = shards.decode((tmp_path / "a" / a["file"]).read_bytes())
+    pages, texts, source, _ = shards.decode((tmp_path / "a" / a["file"]).read_bytes())
     assert [p.path for p in pages] == ["sft_trainer", "chat_templates"]
     assert texts[pages[0].url] == PAGE and source == "test"
 
@@ -332,3 +333,84 @@ def test_deprecation_line_is_quoted_without_links():
     md = "Intro.\n\nThe `keep_end` value is **deprecated**, see [the guide](/docs/x#y).\nMore."
     assert deprecation_line(md) == "The keep_end value is deprecated, see the guide."
     assert deprecation_line("nothing here") is None
+
+
+# ---------------------------------------------------------------- search by meaning (embed.py)
+
+
+def _tiny_model(tmp_path):
+    """A stand-in for potion-base-8M: same file layout, five words, one axis each."""
+    import json
+    import struct
+    from array import array
+
+    from hf_docsearch import embed
+
+    vocab = ["[PAD]", "[UNK]", "adapter", "##s", "lora", "chat", "template", "low", "rank"]
+    axis = {"adapter": 0, "##s": 0, "lora": 0, "low": 0, "rank": 0, "chat": 1, "template": 1}
+    table = array("f", [0.0] * (len(vocab) * embed.DIM))
+    for i, w in enumerate(vocab):
+        if w in axis:
+            table[i * embed.DIM + axis[w]] = 1.0
+    d = tmp_path / "model"
+    d.mkdir()
+    (d / "vocab.txt").write_text("\n".join(vocab) + "\n")
+    header = json.dumps({"embeddings": {"dtype": "F32", "shape": [len(vocab), embed.DIM],
+                                        "data_offsets": [0, len(table) * 4]}}).encode()  # fmt: skip
+    (d / "model.safetensors").write_bytes(struct.pack("<Q", len(header)) + header + table.tobytes())
+    return embed.Model(d)
+
+
+def test_wordpiece_matches_bert_rules(tmp_path):
+    m = _tiny_model(tmp_path)
+    ids = m.tok.ids
+    # lowercased, accents stripped, punctuation split off, ## continuations, unknown words dropped
+    assert m.tok.encode("LoRA adapters, Chât-templàte zzz") == [
+        ids["lora"], ids["adapter"], ids["##s"], ids["chat"], ids["template"]
+    ]  # fmt: skip
+
+
+def test_meaning_ranks_and_quantizes(tmp_path):
+    from hf_docsearch import embed
+
+    m = _tiny_model(tmp_path)
+    q = m.embed("low rank")
+    rows = [(1, embed.quantize(m.embed("chat template"))), (2, embed.quantize(m.embed("lora adapters")))]
+    assert [sid for sid, _ in embed.top(q, rows, 2)] == [2, 1]
+    assert len(rows[0][1]) == embed.RECORD and m.embed("zzz") is None
+
+
+def test_search_adds_sections_close_in_meaning(db, tmp_path, monkeypatch):
+    from hf_docsearch import embed
+
+    m = _tiny_model(tmp_path)
+    monkeypatch.setattr(embed, "model", lambda: m)
+    rows = db.execute("SELECT s.id, s.hpath, p.md, s.start, s.leaf_end FROM sections s JOIN pages p ON p.id=s.page_id")
+    with db:
+        for r in rows.fetchall():
+            v = m.embed(embed.section_text(r["hpath"], r["md"][r["start"] : r["leaf_end"]]))
+            if v:
+                db.execute("INSERT INTO vecs VALUES (?,?,?)", (r["id"], "trl@v1.20.0", embed.quantize(v)))
+    # "low rank" is in no section's words, but it sits on the LoRA/adapter axis
+    res = search.search(db, "low rank", ["trl@v1.20.0"], limit=5)
+    assert res.total == 0 and res.by_meaning >= 1 and res.words_only == []
+    assert res.hits and all(h.by_meaning and h.missing for h in res.hits)
+    assert search.search(db, "low rank", ["trl@v1.20.0"], limit=5, meaning=False).hits == []
+    # a library indexed without vectors is reported, not silently searched by words alone
+    assert search.search(db, "peft", ["trl@v1.20.0", "peft@v0.22.0"], limit=5).words_only == ["peft@v0.22.0"]
+
+
+def test_shard_carries_vectors_for_the_same_model_only(db, tmp_path, monkeypatch):
+    from hf_docsearch import embed, shards
+
+    sids = [r[0] for r in db.execute("SELECT id FROM sections ORDER BY id")]
+    rec = embed.quantize([1.0] + [0.0] * (embed.DIM - 1))
+    with db:
+        db.executemany("INSERT INTO vecs VALUES (?,?,?)", [(s, "trl@v1.20.0", rec) for s in sids])
+    e = shards.export(db, "trl@v1.20.0", tmp_path / "a")
+    assert e["embed"] == embed.TAG
+    body = (tmp_path / "a" / e["file"]).read_bytes()
+    pages, _, _, vecs = shards.decode(body)
+    assert sum(len(v) for v in vecs.values()) == len(sids) and all(x == rec for v in vecs.values() for x in v)
+    monkeypatch.setattr(embed, "TAG", "another/model@0")
+    assert shards.decode(body)[3] == {}  # vectors from another model are ignored, not mixed in

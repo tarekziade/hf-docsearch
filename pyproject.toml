@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "hf-docsearch"
-version = "0.2.0"
+version = "0.4.0"
 description = "Experimental: search, grep and read huggingface.co/docs and the Hub from an agent's shell, for the library versions you have installed"
 readme = "README.md"
 requires-python = ">=3.10"
@@ -13,6 +13,7 @@ dependencies = []
 
 [project.optional-dependencies]
 dev = ["pytest", "ruff"]
+vectors = ["numpy"]  # computes section vectors for docs built locally; queries need nothing
 
 [project.scripts]
 hf-docsearch = "hf_docsearch.cli:main"

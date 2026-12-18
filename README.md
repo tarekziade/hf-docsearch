@@ -125,7 +125,7 @@ hf docsearch agent-instructions >> AGENTS.md                  # tell agents to u
   second. So, as in Wauplin/hf-docs, a daily job (`.github/workflows/publish-index.yml`)
   publishes the docs to a public Hub bucket, `tarekziade/hf-docsearch-index`, but per
   (library, version), so a project pulls only what it uses:
-  `shards/transformers/v5.27.0.jsonl.gz` is 4.8 MB.
+  `shards/transformers/v5.27.0.jsonl.gz` is 9.4 MB, about half of it section vectors.
   - A `manifest.json` lists each shard's size and sha256. It's re-checked at most once a day
     with a conditional request.
   - A shard whose sha256 hasn't changed is never downloaded again.
@@ -153,6 +153,21 @@ hf docsearch agent-instructions >> AGENTS.md                  # tell agents to u
   underscored names are exact phrases, so `qwen3.8` doesn't match every `qwen3` page.
   Results matching only some terms are listed after the full matches and say which terms
   they lack. A page can fill at most 2 slots before other pages get a turn.
+- **Search by meaning.** Each section also has a vector from
+  [minishlab/potion-base-8M](https://huggingface.co/minishlab/potion-base-8M), a static
+  (model2vec) embedding: the mean of one 256-d vector per WordPiece token, so no torch. The
+  query is embedded in pure Python from a 30 MB lookup table, downloaded once and pinned by
+  revision and sha256. The 50 closest sections are merged with the 50 best word matches by
+  reciprocal rank fusion. Sections that match no query term but are close in meaning are
+  counted (`8 more only close in meaning`) and marked; `--words-only` turns this off.
+  - Section vectors ship in the shards (int8, 258 bytes a section). A library built locally
+    from the docs server gets them only if numpy is installed (`pip install
+    'hf-docsearch[vectors]'`); otherwise the output says which libraries were searched by
+    words only.
+  - On 60 questions written blind from sampled guide sections of trl, peft and transformers,
+    the right section was in the top 10 for 46 with meaning against 43 with words alone
+    (MRR@10 0.60 against 0.50; right page 55 against 51), for about 0.1 s more a query.
+    Qwen3-Embedding-0.6B found 52 alone, but needs torch and a 1.2 GB model.
 - **Grep.** Python regex, line by line, over the same pages. Every hit is a section id plus a
   line number, with counts of lines, sections and pages.
 - **Hub.** Models, datasets and Spaces come from `/api/{models,datasets,spaces}?search=`
@@ -164,12 +179,13 @@ hf docsearch agent-instructions >> AGENTS.md                  # tell agents to u
   one `hf auth login` stored. A Hub failure is reported inline and never hides the docs
   results.
 - **No dependencies.** Standard library only (urllib, sqlite3, gzip), Python ≥ 3.10, any OS.
+  numpy is optional: it computes vectors for docs built locally, and speeds up scoring.
 
 ## Known gaps / next experiments
 
-- Ranking is plain BM25 on lexical matches. "How do I train only on completions" won't find
-  `completion_only_loss` unless the words overlap. Hybrid or embedding retrieval is the next
-  step, and should be measured on a small judged query set before it ships.
+- Search by meaning was measured on 60 questions written from the sections they target,
+  which favours word matching. The next check is a blind comparison on real agent questions,
+  and whether a stronger embedder (Qwen3-Embedding, as hf-find uses) is worth torch.
 - Deprecations are found by keyword: a result quotes the line that mentions one
   (`⚠ deprecation: The "keep_end" value is deprecated…`). It is not real API diffing. Neither "exists only on main" nor "changed since your version" is implemented.
 - The bucket only holds versions that were *latest* on some day after the job started (plus

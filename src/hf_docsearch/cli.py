@@ -16,7 +16,7 @@ import re
 import sys
 from pathlib import Path
 
-from . import __version__, hub, net, shards
+from . import __version__, embed, hub, net, shards
 from .env import Env, detect
 from .grep import grep as run_grep
 from .index import Resolved, available_libs, connect, ensure, resolve
@@ -36,7 +36,8 @@ huggingface_hub, the Hub, ...) from memory: these APIs move fast. Look them up:
     hf docsearch read <lib>/<page> --toc           # a page's sections and their sizes
     hf docsearch grep '<regex>'                    # exact patterns (argument names, error messages)
 
-Results say how many sections match and which ones match only some terms; reads say where they were cut;
+Search matches words and meaning: results say how many sections match, which match only some
+terms, and which are only close in meaning; reads say where they were cut;
 follow the printed `next:` / `continue:` commands instead of guessing URLs.
 """
 
@@ -148,7 +149,11 @@ def cmd_search(args) -> int:
     db = connect()
     resolved, origin, notes = select(db, args)
     keys = [r.key for r in resolved]
-    res = run_search(db, args.query, keys, args.limit, args.page) if "docs" in args.scope else None
+    res = (
+        run_search(db, args.query, keys, args.limit, args.page, meaning=not args.words_only)
+        if "docs" in args.scope
+        else None
+    )
     hub_kinds = [k for k in hub.KINDS if k in args.scope]
     hub_res = hub.search(args.query, hub_kinds, args.hub_limit) if hub_kinds else []
     labels = {r.key: r.label for r in resolved}
@@ -169,6 +174,9 @@ def cmd_search(args) -> int:
                 "terms": res.terms,
                 "total": res.total,
                 "total_matching_all_terms": res.total_all,
+                "close_in_meaning_only": res.by_meaning,
+                "libraries_searched_by_words_only": res.words_only,
+                "meaning_search_error": res.meaning_error,
                 "page": args.page,
                 "results": [
                     {
@@ -179,6 +187,7 @@ def cmd_search(args) -> int:
                         "chars": h.size,
                         "snippet": h.snippet,
                         "missing_terms": h.missing,
+                        "close_in_meaning": h.by_meaning,
                         "deprecation": h.deprecated,
                     }
                     for h in res.hits
@@ -203,6 +212,11 @@ def cmd_search(args) -> int:
     for n in notes:
         b.add(f"note: {n}\n", reserve=0)
     if res is not None:
+        if res.words_only and len(res.words_only) < len(keys):
+            words = ", ".join(labels.get(k, k).split(" (")[0] for k in res.words_only)
+            b.add(f"note: {words} searched by words only (indexed without vectors)\n", reserve=0)
+        if res.meaning_error:
+            b.add(f"note: search by meaning unavailable ({res.meaning_error}); words only\n", reserve=0)
         b.add("\n", reserve=0)
         if res.total == 0:
             b.add(f"no docs section matches any of: {' '.join(res.terms)}\n", reserve=0)
@@ -215,6 +229,8 @@ def cmd_search(args) -> int:
                     + "\n"
                 )
             b.add("  try: fewer or different words · --all-libs · --lib <name> · --scope models,papers\n")
+            if res.hits:
+                b.add("closest sections by meaning:\n", reserve=0)
         elif len(res.terms) > 1 and res.total_all == 0:
             b.add(f"no section matches all of: {' '.join(res.terms)} · best partial matches:\n", reserve=0)
         start = args.limit * (args.page - 1)
@@ -225,13 +241,16 @@ def cmd_search(args) -> int:
             if h.hpath:
                 block += f"   § {h.hpath}\n"
             block += f"   {h.snippet[:220]}\n"
-            if h.missing:
+            if h.missing and len(h.missing) == len(res.terms):
+                block += "   (no query term here; close in meaning)\n"
+            elif h.missing:
                 block += f"   (partial: no '{' '.join(h.missing)}')\n"
             if h.deprecated:
                 block += f"   ⚠ deprecation: {h.deprecated}\n"
             if not b.add(block):
                 break
-        if res.total:
+        listed = res.total + res.by_meaning
+        if listed:
             shown_to = start + len(res.hits) - b.dropped
             shown = f"showing {start + 1}–{shown_to}"
             if len(res.terms) > 1 and res.total_all == 0:
@@ -242,11 +261,15 @@ def cmd_search(args) -> int:
                 if res.total > res.total_all:
                     line += f"; {res.total - res.total_all:,} more have some (marked partial)"
                 line += f" · {shown}"
-            else:
+            elif res.total:
                 line = f"{res.total:,} section{'s' if res.total != 1 else ''} match · {shown}"
+            else:
+                line = shown
+            if res.by_meaning:
+                line = line.replace(" · showing", f"; {res.by_meaning} more only close in meaning · showing", 1)
             if b.dropped:
                 line += f" · {b.dropped} cut by --max-chars"
-            if shown_to < res.total:
+            if shown_to < listed:
                 line += f" · next: --page {args.page + 1}"
             b.add(line + " · read: hf docsearch read <id>\n", reserve=0)
     for h in hub_res:
@@ -261,7 +284,7 @@ def cmd_search(args) -> int:
         if not b.add(block):
             b.add(f"\n{h.kind}: {len(h.hits)} results cut by --max-chars\n", reserve=0)
     sys.stdout.write(b.text())
-    return 0 if (res is None or res.total or any(h.hits for h in hub_res)) else 1
+    return 0 if (res is None or res.hits or any(h.hits for h in hub_res)) else 1
 
 
 def _find_page(db, lib: str, path: str, keys: list[str]):
@@ -417,7 +440,11 @@ def cmd_export(args) -> int:
         except net.NotFound:
             print(f"note: no previous manifest at {args.previous}; starting a new one", file=sys.stderr)
     # released docs never change: a vX.Y.Z already published is not fetched again (--rebuild to force)
-    published = {k for k in previous.get("shards", {}) if k.partition("@")[2].startswith("v") and not args.rebuild}
+    released = {k: e for k, e in previous.get("shards", {}).items() if k.partition("@")[2].startswith("v")}
+    published = set() if args.rebuild else set(released)
+    # ... but one published without vectors (or with another model's) gets them: its own shard is
+    # pulled back from the bucket, vectors are computed here, and it is published again
+    upgrade = [] if args.rebuild else [k for k, e in released.items() if e.get("embed") != embed.TAG]
     resolved, _, notes = select(db, args, use_env=False, use_shards=False, skip=published)  # docs server only
     for n in notes:
         print(f"note: {n}", file=sys.stderr)
@@ -425,9 +452,22 @@ def cmd_export(args) -> int:
     kept = [r.key for r in resolved if r.key in published]
     if kept:
         print(f"{len(kept)} released versions already published; not rebuilt")
-    for r in resolved:
-        if r.key in published:
+    if upgrade:
+        if not embed.has_numpy():
+            print("error: adding vectors needs numpy", file=sys.stderr)
+            return 1
+        print(f"{len(upgrade)} published versions have no vectors; adding them from their shards")
+    todo = [r for r in resolved if r.key not in published]
+    for key in upgrade:
+        lib, _, version = key.partition("@")
+        r = Resolved(lib, version, None, None)
+        try:
+            ensure(db, r, use_shards=True)
+        except Exception as e:  # noqa: BLE001 - keep the previous shard listed
+            print(f"note: {key}: could not add vectors ({type(e).__name__}: {e})", file=sys.stderr)
             continue
+        todo.append(r)
+    for r in todo:
         row = db.execute("SELECT pages FROM libs WHERE key=?", (r.key,)).fetchone()
         if row is None:
             continue  # failed to index; reported in notes
@@ -522,6 +562,7 @@ def build_parser() -> argparse.ArgumentParser:
         help="comma list of: docs, models, datasets, spaces, papers (default: docs,models)",
     )
     s.add_argument("--hub-limit", type=int, default=3)
+    s.add_argument("--words-only", action="store_true", help="match words only; skip search by meaning")
     s.add_argument("--max-chars", type=int, default=4000, help="output budget (default 4000; 0 = unlimited)")
     s.add_argument("--json", action="store_true")
     s.set_defaults(func=cmd_search)
