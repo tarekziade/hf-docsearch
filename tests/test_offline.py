@@ -298,3 +298,33 @@ def test_get_retries_429_then_drops_a_rejected_token(monkeypatch):
     body, _ = net.get("/docs/trl/llms.txt")
     assert body == b"ok"
     assert calls == ["Bearer hf_stale", "Bearer hf_stale", None]
+
+
+def test_rank_models_puts_originals_before_quantized_copies():
+    from hf_docsearch.hub import rank_models
+
+    items = [
+        {"id": "unsloth/Q-27B-GGUF", "downloads": 9_000, "tags": ["gguf", "base_model:quantized:Q/Q-27B"]},
+        {"id": "mlx-community/Q-27B-4bit", "downloads": 5_000, "tags": ["mlx", "base_model:quantized:Q/Q-27B"]},
+        {"id": "someone/Q-27B-tuned", "downloads": 4_000, "tags": ["base_model:finetune:Q/Q-27B"]},
+        {"id": "Q/Q-27B", "downloads": 1_000, "tags": ["transformers"]},
+    ]
+    hits = rank_models(items, 4)
+    assert [h.id for h in hits] == [
+        "model:Q/Q-27B",
+        "model:someone/Q-27B-tuned",
+        "model:unsloth/Q-27B-GGUF",
+        "model:mlx-community/Q-27B-4bit",
+    ]
+    assert "base model of 3 matching repos" in hits[0].line
+    assert "finetune of Q/Q-27B" in hits[1].line
+    assert "not training" in hits[2].line
+    assert len(rank_models(items, 2)) == 2
+
+
+def test_deprecation_line_is_quoted_without_links():
+    from hf_docsearch.search import deprecation_line
+
+    md = "Intro.\n\nThe `keep_end` value is **deprecated**, see [the guide](/docs/x#y).\nMore."
+    assert deprecation_line(md) == "The keep_end value is deprecated, see the guide."
+    assert deprecation_line("nothing here") is None

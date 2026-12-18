@@ -179,7 +179,7 @@ def cmd_search(args) -> int:
                         "chars": h.size,
                         "snippet": h.snippet,
                         "missing_terms": h.missing,
-                        "mentions_deprecation": h.deprecated,
+                        "deprecation": h.deprecated,
                     }
                     for h in res.hits
                 ],
@@ -228,19 +228,22 @@ def cmd_search(args) -> int:
             if h.missing:
                 block += f"   (partial: no '{' '.join(h.missing)}')\n"
             if h.deprecated:
-                block += "   ⚠ this section mentions a deprecation\n"
+                block += f"   ⚠ deprecation: {h.deprecated}\n"
             if not b.add(block):
                 break
         if res.total:
             shown_to = start + len(res.hits) - b.dropped
+            shown = f"showing {start + 1}–{shown_to}"
             if len(res.terms) > 1 and res.total_all == 0:
-                line = f"no section has all terms · showing {start + 1}–{shown_to} of {res.total} partial matches"
+                line = f"no section has all terms; {res.total:,} have some · {shown}"
             elif len(res.terms) > 1:
-                line = f"showing {start + 1}–{shown_to} of {res.total_all} matching all terms"
+                has = "section has" if res.total_all == 1 else "sections have"
+                line = f"{res.total_all:,} {has} all terms"
                 if res.total > res.total_all:
-                    line += f" (+{res.total - res.total_all} partial)"
+                    line += f"; {res.total - res.total_all:,} more have some (marked partial)"
+                line += f" · {shown}"
             else:
-                line = f"showing {start + 1}–{shown_to} of {res.total}"
+                line = f"{res.total:,} section{'s' if res.total != 1 else ''} match · {shown}"
             if b.dropped:
                 line += f" · {b.dropped} cut by --max-chars"
             if shown_to < res.total:
@@ -515,8 +518,8 @@ def build_parser() -> argparse.ArgumentParser:
     s.add_argument("--page", type=int, default=1)
     s.add_argument(
         "--scope",
-        default="docs,models,papers",
-        help="comma list of: docs, models, datasets, spaces, papers (default: docs,models,papers)",
+        default="docs,models",
+        help="comma list of: docs, models, datasets, spaces, papers (default: docs,models)",
     )
     s.add_argument("--hub-limit", type=int, default=3)
     s.add_argument("--max-chars", type=int, default=4000, help="output budget (default 4000; 0 = unlimited)")

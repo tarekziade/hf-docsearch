@@ -59,7 +59,7 @@ class Hit:
     snippet: str
     matched: list[str]
     missing: list[str]
-    deprecated: bool
+    deprecated: str | None  # the line that mentions a deprecation, if any
 
     @property
     def ref(self) -> str:
@@ -89,6 +89,20 @@ def _rows(db: sqlite3.Connection, match: str, keys: list[str]) -> list[sqlite3.R
 
 def _has(db: sqlite3.Connection, sid: int, term: str) -> bool:
     return db.execute("SELECT 1 FROM fts WHERE rowid=? AND fts MATCH ?", (sid, fts_term(term))).fetchone() is not None
+
+
+def deprecation_line(md: str) -> str | None:
+    """The first line of a section that mentions a deprecation, trimmed, so an agent can judge it."""
+    for line in md.splitlines():
+        if re.search(r"\bdeprecat", line, re.I):
+            line = re.sub(r"\[([^\]]*)\]\([^)]*\)", r"\1", line)  # [text](url) -> text
+            line = re.sub(r"\s+", " ", re.sub(r"[*`>#]|<[^>]+>", "", line)).strip()
+            m = re.search(r"\bdeprecat", line, re.I)
+            if len(line) > 200:  # keep the words around the mention
+                a = max(0, m.start() - 90)
+                line = ("…" if a else "") + line[a : a + 190].strip() + "…"
+            return line
+    return None
 
 
 def clean_snippet(s: str) -> str:
@@ -148,7 +162,7 @@ def search(db: sqlite3.Connection, query: str, keys: list[str], limit: int, page
                 m["end_"] - m["start"],
                 clean_snippet(r["snip"]),
                 [shown[t] for t in matched], [shown[t] for t in ts if t not in matched],
-                bool(re.search(r"\bdeprecat", leaf, re.I)),
+                deprecation_line(leaf),
             )
         )  # fmt: skip
 

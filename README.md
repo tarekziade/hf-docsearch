@@ -24,7 +24,7 @@ checkpoint names that are not on the page) or cut them off.
 `hf docsearch` turns that into three commands, modelled on `hf papers search` / `hf papers read`:
 
 - **One query covers every library and the Hub.** `search` covers the docs of every HF library
-  installed in the project, plus the Hub docs, models and papers (datasets and Spaces with
+  installed in the project, plus the Hub docs and models (datasets, Spaces and papers with
   `--scope`). The agent doesn't need to know which library holds the answer.
 - **Results are pointers, reads are exact.** `search` and `grep` return section ids. `read`
   returns the section's Markdown byte for byte, never a summary.
@@ -33,7 +33,8 @@ checkpoint names that are not on the page) or cut them off.
   `*.dist-info` directories. It never relies on `hf`'s own interpreter, which runs in an
   isolated environment. With `transformers==5.27.0` installed you get the v5.27.0 docs, and
   every result shows its version.
-- **It never hides what's missing.** Every list says `showing 1–5 of 37`. Results that match
+- **It never hides what's missing.** Every list says how many sections match
+  (`14 sections have all terms; 1,650 more have some · showing 1–4`). Results that match
   only some terms are labelled `(partial: no 'qwen3.8')`, every cut says where it cut and how
   to continue, and a miss says so with suggestions instead of returning an empty list.
 - **Output fits in one tool call.** It's compact by default, with `--max-chars` as a hard
@@ -57,17 +58,24 @@ trl 1.20.0 · peft 0.22.0 · transformers 5.27.0 · hub   (detected from ./.venv
  4 trl/sft_trainer#train-adapters-with-peft   [trl 1.20.0]  1.3 KB
    § Customization > Train adapters with PEFT
    …SFTTrainer from peft import LoraConfig dataset = load_dataset("trl-lib/Capybara", split="train") trainer = SFTTrainer(…
-showing 1–4 of 14 matching all terms (+1650 partial) · next: --page 2 · read: hf docsearch read <id>
+14 sections have all terms; 1,650 more have some (marked partial) · showing 1–4 · next: --page 2 · read: hf docsearch read <id>
 
 models:
    model:mmint6424/qwen2_5vl_7b_lora_sft   image-text-to-text · 429 dl · 0 likes
    model:Moeblack/Qwen3.8-27B-chinese-taste-sft-lora   text-generation · 248 dl · 20 likes
    more: --scope models --hub-limit N
+```
 
-papers:
-   paper:2605.09015   LLiMba: Sardinian on a Single GPU -- Adapting a 3B Language Model to a Vanishing Romance Language (2026, 1▲)
-   paper:2609.36585   Transformers Stop Thinking Too Early, and a Tiny LoRA Fixes It (2026, 21▲)
-   more: --scope papers --hub-limit N
+Model results list the original checkpoints first, then fine-tunes, then quantized copies,
+which are marked as not trainable:
+
+```console
+$ hf docsearch search "Qwen3.8" --scope models --hub-limit 3
+models:
+   model:Qwen/Qwen3.8-27B   image-text-to-text · 3.5M dl · 21.6k likes · base model of 42 matching repos
+   model:Qwen/Qwen3.8-Flash-Next   image-text-to-text · 295.1k dl · 7.5k likes · base model of 16 matching repos
+   model:JSon-AI/Qwen3.8-Flash-Next-Basalt-Uncensored   text-generation · 133.4k dl · 7 likes
+   more: --scope models --hub-limit N
 ```
 
 ```console
@@ -148,7 +156,11 @@ hf docsearch agent-instructions >> AGENTS.md                  # tell agents to u
 - **Grep.** Python regex, line by line, over the same pages. Every hit is a section id plus a
   line number, with counts of lines, sections and pages.
 - **Hub.** Models, datasets and Spaces come from `/api/{models,datasets,spaces}?search=`
-  (sorted by downloads), papers from `/api/papers/search`. The token is `$HF_TOKEN` or the
+  (sorted by downloads). For models it fetches the top 100 with their tags and re-ranks them:
+  sorting by downloads alone puts `unsloth/Qwen3.8-27B-GGUF` above `Qwen/Qwen3.8-27B`. A repo
+  that other results name in their `base_model:` tags, and that has no base model itself, is
+  an original and goes first; then fine-tunes; then quantized copies (GGUF, MLX, GPTQ, AWQ,
+  FP8, …), marked "for inference, not training". Papers from `/api/papers/search`. The token is `$HF_TOKEN` or the
   one `hf auth login` stored. A Hub failure is reported inline and never hides the docs
   results.
 - **No dependencies.** Standard library only (urllib, sqlite3, gzip), Python ≥ 3.10, any OS.
@@ -158,8 +170,8 @@ hf docsearch agent-instructions >> AGENTS.md                  # tell agents to u
 - Ranking is plain BM25 on lexical matches. "How do I train only on completions" won't find
   `completion_only_loss` unless the words overlap. Hybrid or embedding retrieval is the next
   step, and should be measured on a small judged query set before it ships.
-- "Deprecated" is a keyword flag (`⚠ this section mentions a deprecation`), not real API
-  diffing. Neither "exists only on main" nor "changed since your version" is implemented.
+- Deprecations are found by keyword: a result quotes the line that mentions one
+  (`⚠ deprecation: The "keep_end" value is deprecated…`). It is not real API diffing. Neither "exists only on main" nor "changed since your version" is implemented.
 - The bucket only holds versions that were *latest* on some day after the job started (plus
   `transformers@main`). Older versions come from the docs server the first time.
 - Hub model/dataset/Space search is the Hub's substring search on repo ids, so multi-word
