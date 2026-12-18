@@ -1,0 +1,455 @@
+# TRL - Transformers Reinforcement Learning: Getting started
+
+## Getting started
+
+- [TRL](https://huggingface.co/docs/trl/v1.20.0/index.md): TRL is a full stack library where we provide a set of tools to train transformer language models with methods like Supervised Fine-Tuning (SFT), Group Relative Policy Optimization (GRPO), Direct…
+- [Installation](https://huggingface.co/docs/trl/v1.20.0/installation.md): You can install TRL either from PyPI or from source:
+- [Quickstart](https://huggingface.co/docs/trl/v1.20.0/quickstart.md): TRL is a comprehensive library for post-training foundation models using techniques like Supervised Fine-Tuning (SFT), Group Relative Policy Optimization (GRPO), Direct Preference Optimization (DPO).
+- [Usage Stats Collection](https://huggingface.co/docs/trl/v1.20.0/usage_stats.md): TRL collects anonymous usage statistics to help the maintainers understand which trainers, model architectures, and hardware configurations are used in the wild.
+
+### TRL
+https://huggingface.co/docs/trl/v1.20.0/index.md
+
+# TRL - Transformers Reinforcement Learning
+
+TRL is a full stack library where we provide a set of tools to train transformer language models with methods like Supervised Fine-Tuning (SFT), Group Relative Policy Optimization (GRPO), Direct Preference Optimization (DPO), Reward Modeling, and more.
+The library is integrated with 🤗 [transformers](https://github.com/huggingface/transformers).
+
+## 🎉 What's new
+
+**⚡ AsyncGRPOTrainer is now stable:** [AsyncGRPOTrainer](/docs/trl/v1.20.0/en/async_grpo_trainer#trl.AsyncGRPOTrainer) graduates to the stable API. It runs GRPO much faster by decoupling generation from training: a vLLM server streams rollouts while the trainer updates the model.
+
+## Taxonomy
+
+Below is an overview of TRL trainers, organized by maturity and method type.
+
+#### Online methods
+
+- [`AsyncGRPOTrainer`](async_grpo_trainer)
+- [`GRPOTrainer`](grpo_trainer)
+- [`RLOOTrainer`](rloo_trainer)
+
+#### Reward modeling
+
+- [`RewardTrainer`](reward_trainer)
+
+#### Offline methods
+
+- [`SFTTrainer`](sft_trainer)
+- [`DPOTrainer`](dpo_trainer)
+- [`KTOTrainer`](kto_trainer)
+
+#### Knowledge distillation
+
+- [`DistillationTrainer`](distillation_trainer)
+
+### Experimental
+
+#### Online methods
+
+- [`GMPOTrainer`](gmpo)
+- [`OnlineDPOTrainer`](online_dpo_trainer)
+
+#### Offline methods
+
+- [BEMA for Reference Model](bema_for_reference_model)
+- [`CPOTrainer`](cpo_trainer)
+- [`ORPOTrainer`](orpo_trainer)
+
+#### Knowledge distillation
+
+- [`AsyncDistillationTrainer`](async_distillation_trainer)
+- [`GKDTrainer`](gkd_trainer)
+- [`GOLDTrainer`](gold_trainer)
+- [`IWOPDTrainer`](iw_opd_trainer)
+- [`SDFTTrainer`](sdft_trainer)
+- [`SDPOTrainer`](sdpo_trainer)
+
+You can also explore TRL-related models, datasets, and demos in the [TRL Hugging Face organization](https://huggingface.co/trl-lib).
+
+## Learn
+
+Learn post-training with TRL and other libraries in 🤗 [smol course](https://github.com/huggingface/smol-course).
+
+## Contents
+
+The documentation is organized into the following sections:
+
+- **Getting Started**: installation and quickstart guide.
+- **Conceptual Guides**: dataset formats, training FAQ, and understanding logs.
+- **How-to Guides**: reducing memory usage, speeding up training, distributing training, etc.
+- **Integrations**: DeepSpeed, PEFT, etc.
+- **Examples**: example overview, community tutorials, etc.
+- **API**: trainers, utils, etc.
+
+## Blog posts
+
+[![thumbnail](https://huggingface.co/spaces/trl-lib/async-grpo-stable/resolve/main/app/public/thumb.png)](https://huggingface.co/spaces/trl-lib/async-grpo-stable)
+
+Published on November 13, 2026
+
+AsyncGRPOTrainer is stable: async RL in TRL
+
+[![thumbnail](https://raw.githubusercontent.com/huggingface/blog/main/assets/asyncgrpo-lora-hfjobs/thumbnail.png)](https://huggingface.co/blog/asyncgrpo-lora-hfjobs)
+
+Published on September 10, 2026
+
+Async GRPO with LoRA across HF Jobs: a bucket, a proxy, and no NCCL
+
+[![thumbnail](https://raw.githubusercontent.com/huggingface/blog/main/assets/delta-weight-sync/thumbnail.png)](https://huggingface.co/blog/delta-weight-sync)
+
+Published on May 27, 2026
+
+Shipping a Trillion Parameters With a Hub Bucket: Delta Weight Sync in TRL
+
+[![thumbnail](https://huggingface.co/spaces/HuggingFaceTB/trl-distillation-trainer/resolve/main/app/public/thumb.png)](https://huggingface.co/spaces/HuggingFaceTB/trl-distillation-trainer)
+
+Published on April 12, 2026
+
+Distilling 100B+ Models 40x Faster with TRL
+
+[![thumbnail](https://raw.githubusercontent.com/huggingface/blog/main/assets/trl-v1/thumbnail.png)](https://huggingface.co/blog/trl-v1)
+
+Published on March 31, 2026
+
+TRL v1.0: Post-Training Library Built to Move with the Field
+
+[![thumbnail](https://raw.githubusercontent.com/huggingface/blog/main/assets/async-rl-landscape/thumbnail.png)](https://huggingface.co/blog/async-rl-training-landscape)
+
+Published on March 10, 2026
+
+Keep the Tokens Flowing: Lessons from 16 Open-Source RL Libraries
+
+[![thumbnail](https://raw.githubusercontent.com/huggingface/blog/main/assets/ulysses/thumbnail.png)](https://huggingface.co/blog/ulysses-sp)
+
+Published on March 9, 2026
+
+Ulysses Sequence Parallelism: Training with Million-Token Contexts
+
+[![thumbnail](https://huggingface.co/spaces/HuggingFaceH4/on-policy-distillation/resolve/main/app/public/thumb.png)](https://huggingface.co/spaces/HuggingFaceH4/on-policy-distillation)
+
+Published on October 29, 2025
+
+Unlocking On-Policy Distillation for Any Model Family
+
+[![thumbnail](https://raw.githubusercontent.com/huggingface/blog/main/assets/openenv/thumbnail.png)](https://huggingface.co/blog/openenv)
+
+Published October 23, 2025
+
+Building the Open Agent Ecosystem Together: Introducing OpenEnv
+
+[![thumbnail](https://raw.githubusercontent.com/huggingface/blog/main/assets/trl_vlm/thumbnail.png)](https://huggingface.co/blog/trl-vlm-alignment)
+
+Published on August 7, 2025
+
+Vision Language Model Alignment in TRL ⚡️
+
+[![thumbnail](https://raw.githubusercontent.com/huggingface/blog/main/assets/vllm-colocate/thumbnail.png)](https://huggingface.co/blog/vllm-colocate)
+
+Published on June 3, 2025
+
+NO GPU left behind: Unlocking Efficiency with Co-located vLLM in TRL
+
+[![thumbnail](https://raw.githubusercontent.com/huggingface/blog/main/assets/liger-grpo/thumbnail.png)](https://huggingface.co/blog/liger-grpo)
+
+Published on May 25, 2025
+
+🐯 Liger GRPO meets TRL
+
+[![thumbnail](https://raw.githubusercontent.com/huggingface/blog/main/assets/open-r1/thumbnails.png)](https://huggingface.co/blog/open-r1)
+
+Published on January 28, 2025
+
+Open-R1: a fully open reproduction of DeepSeek-R1
+
+[![thumbnail](https://raw.githubusercontent.com/huggingface/blog/main/assets/dpo_vlm/thumbnail.png)](https://huggingface.co/blog/dpo_vlm)
+
+Published on July 10, 2024
+
+Preference Optimization for Vision Language Models with TRL
+
+[![thumbnail](https://raw.githubusercontent.com/huggingface/blog/main/assets/putting_rl_back_in_rlhf_with_rloo/thumbnail.png)](https://huggingface.co/blog/putting_rl_back_in_rlhf_with_rloo)
+
+Published on June 12, 2024
+
+Putting RL back in RLHF
+
+[![thumbnail](https://raw.githubusercontent.com/huggingface/blog/main/assets/hf_unsloth/thumbnail.png)](https://huggingface.co/blog/unsloth-trl)
+
+Published on January 10, 2024
+
+Make LLM Fine-tuning 2x faster with Unsloth and 🤗 TRL
+
+[![thumbnail](https://raw.githubusercontent.com/huggingface/blog/main/assets/166_trl_ddpo/thumbnail.png)](https://huggingface.co/blog/trl-ddpo)
+
+Published on September 29, 2023
+
+Finetune Stable Diffusion Models with DDPO via TRL
+
+[![thumbnail](https://raw.githubusercontent.com/huggingface/blog/main/assets/157_dpo_trl/dpo_thumbnail.png)](https://huggingface.co/blog/dpo-trl)
+
+Published on August 8, 2023
+
+Fine-tune Llama 2 with DPO
+
+[![thumbnail](https://raw.githubusercontent.com/huggingface/blog/main/assets/138_stackllama/thumbnail.png)](https://huggingface.co/blog/stackllama)
+
+Published on April 5, 2023
+
+StackLLaMA: A hands-on guide to train LLaMA with RLHF
+
+[![thumbnail](https://raw.githubusercontent.com/huggingface/blog/main/assets/133_trl_peft/thumbnail.png)](https://huggingface.co/blog/trl-peft)
+
+Published on March 9, 2023
+
+Fine-tuning 20B LLMs with RLHF on a 24GB consumer GPU
+
+[![thumbnail](https://raw.githubusercontent.com/huggingface/blog/main/assets/120_rlhf/thumbnail.png)](https://huggingface.co/blog/rlhf)
+
+Published on December 9, 2022
+
+Illustrating Reinforcement Learning from Human Feedback
+
+## Talks
+
+[![thumbnail](https://huggingface.co/datasets/trl-lib/documentation-images/resolve/main/Fine%20tuning%20with%20TRL%20(Oct%2025).png)](https://huggingface.co/datasets/trl-lib/documentation-images/resolve/main/Fine%20tuning%20with%20TRL%20(Oct%2025).pdf)
+
+Talk given on October 30, 2025
+
+Fine tuning with TRL
+
+### Installation
+https://huggingface.co/docs/trl/v1.20.0/installation.md
+
+# Installation
+
+You can install TRL either from PyPI or from source:
+
+## PyPI
+
+Install the library with pip or [uv](https://docs.astral.sh/uv/):
+
+**Option: uv**
+
+uv is a fast Rust-based Python package and project manager. Refer to [Installation](https://docs.astral.sh/uv/getting-started/installation/) for installation instructions.
+
+```bash
+uv pip install trl
+```
+
+**Option: pip**
+
+```bash
+pip install trl
+```
+
+## Source
+
+You can also install the latest version from source. First clone the repo and then run the installation with `pip`:
+
+```bash
+git clone https://github.com/huggingface/trl.git
+cd trl/
+pip install -e .
+```
+
+If you want the development install you can replace the pip install with the following:
+
+```bash
+pip install -e ".[dev]"
+```
+
+### Quickstart
+https://huggingface.co/docs/trl/v1.20.0/quickstart.md
+
+# Quickstart
+
+TRL is a comprehensive library for post-training foundation models using techniques like Supervised Fine-Tuning (SFT), Group Relative Policy Optimization (GRPO), Direct Preference Optimization (DPO).
+
+## Quick examples
+
+Get started instantly with TRL's most popular trainers. Each example uses compact models for quick experimentation.
+
+### Supervised Fine-Tuning
+
+```python
+from trl import SFTTrainer
+from datasets import load_dataset
+
+trainer = SFTTrainer(
+    model="Qwen/Qwen2.5-0.5B",
+    train_dataset=load_dataset("trl-lib/Capybara", split="train"),
+)
+trainer.train()
+```
+
+### Group Relative Policy Optimization
+
+`accuracy_reward` needs math-verify, which you can install with `pip install trl[math_verify]`.
+
+```python
+from trl import GRPOTrainer
+from datasets import load_dataset
+from trl.rewards import accuracy_reward
+
+trainer = GRPOTrainer(
+    model="Qwen/Qwen2.5-0.5B-Instruct",
+    train_dataset=load_dataset("trl-lib/DeepMath-103K", split="train"),
+    reward_funcs=accuracy_reward,
+)
+trainer.train()
+```
+
+### Direct Preference Optimization
+
+```python
+from trl import DPOTrainer
+from datasets import load_dataset
+
+trainer = DPOTrainer(
+    model="Qwen/Qwen2.5-0.5B-Instruct",
+    train_dataset=load_dataset("trl-lib/ultrafeedback_binarized", split="train"),
+)
+trainer.train()
+```
+
+### Reward Modeling
+
+```python
+from trl import RewardTrainer
+from datasets import load_dataset
+
+dataset = load_dataset("trl-lib/ultrafeedback_binarized", split="train")
+
+trainer = RewardTrainer(
+    model="Qwen/Qwen2.5-0.5B-Instruct",
+    train_dataset=dataset,
+)
+trainer.train()
+```
+
+## Command line interface
+
+Skip the code entirely - train directly from your terminal:
+
+```bash
+# SFT: Fine-tune on instructions
+trl sft --model_name_or_path Qwen/Qwen2.5-0.5B \
+    --dataset_name trl-lib/Capybara
+
+# DPO: Align with preferences  
+trl dpo --model_name_or_path Qwen/Qwen2.5-0.5B-Instruct \
+    --dataset_name trl-lib/ultrafeedback_binarized
+
+# Reward: Train a reward model
+trl reward --model_name_or_path Qwen/Qwen2.5-0.5B-Instruct \
+    --dataset_name trl-lib/ultrafeedback_binarized
+```
+
+## What's next?
+
+### 📚 Learn more
+
+- [SFT Trainer](sft_trainer) - Complete SFT guide
+- [DPO Trainer](dpo_trainer) - Preference alignment
+- [GRPO Trainer](grpo_trainer) - Group relative policy optimization
+
+### 🚀 Scale up
+
+- [Distributed Training](distributing_training) - Multi-GPU setups
+- [Memory Optimization](reducing_memory_usage) - Efficient training
+- [PEFT Integration](peft_integration) - LoRA and QLoRA
+
+### 💡 Examples
+
+- [Example Scripts](https://github.com/huggingface/trl/tree/main/examples) - Production-ready code
+- [Community Tutorials](community_tutorials) - External guides
+
+## Troubleshooting
+
+### Out of memory?
+
+Reduce batch size and enable optimizations:
+
+**Option: SFT**
+
+```python
+training_args = SFTConfig(
+    per_device_train_batch_size=1,  # Start small
+    gradient_accumulation_steps=8,  # Maintain effective batch size
+)
+```
+
+**Option: DPO**
+
+```python
+training_args = DPOConfig(
+    per_device_train_batch_size=1,  # Start small
+    gradient_accumulation_steps=8,  # Maintain effective batch size
+)
+```
+
+**Option: GRPO**
+
+```python
+training_args = GRPOConfig(
+    per_device_train_batch_size=1,  # Start small
+    gradient_accumulation_steps=8,  # Maintain effective batch size
+    num_generations=4,              # Reduce from default 8 (GRPO generates num_generations completions per prompt)
+    max_completion_length=512,      # Tune based on task; longer sequences cost more memory
+)
+```
+
+### Loss not decreasing?
+
+Try adjusting the learning rate:
+
+```python
+training_args = SFTConfig(learning_rate=2e-5)  # Good starting point
+```
+
+For more help, open an [issue on GitHub](https://github.com/huggingface/trl/issues).
+
+### Usage Stats Collection
+https://huggingface.co/docs/trl/v1.20.0/usage_stats.md
+
+# Usage Stats Collection
+
+TRL collects anonymous usage statistics to help the maintainers understand which trainers, model architectures, and hardware configurations are used in the wild. This data informs prioritization decisions about which features to invest in and which to deprecate.
+
+## What is collected
+
+A single ping is sent each time a trainer is instantiated. The payload contains:
+
+- TRL version (e.g. `1.5.0`)
+- Trainer class name, reported only if it is a TRL-defined trainer (e.g. `SFTTrainer`, `GRPOTrainer`). Custom user subclasses are reported as `other`.
+- Model architecture, reported only if it is a model type known to [`transformers`](https://github.com/huggingface/transformers) (e.g. `llama`, `qwen3`). Custom or private architectures are reported as `other`.
+- Whether [PEFT](https://github.com/huggingface/peft) is in use
+- How the training dataset was loaded: `hub` (downloaded from the Hub), `files` (read through a file-based builder such as `json` or `csv` — this also covers Hub repos containing raw json/csv files), `memory` (built in-process, e.g. `Dataset.from_dict`), or `other`. The dataset name and path are never collected.
+- Distributed backend (`deepspeed`, `fsdp`, `ddp`, or `none`)
+- World size, bucketed (`1`, `2-8`, `9-64`, `65+`)
+- Accelerator type (`cuda`, `xpu`, `npu`, `mlu`, `mps`, `cpu`)
+- GPU model name (e.g. `NVIDIA H100 80GB HBM3`), when available
+
+No dataset names, file paths, model identifiers, hyperparameter values, or any other user-provided data are collected. As with any HTTP request, the source IP and standard HTTP headers are visible to the server.
+
+Telemetry is not sent in CI environments (i.e. when the `CI` environment variable is set), nor in offline mode.
+
+## How to opt out
+
+Set either of the following environment variables to disable telemetry:
+
+```bash
+export HF_HUB_DISABLE_TELEMETRY=1   # disables telemetry for all HF libraries
+export HF_HUB_OFFLINE=1             # disables all network calls to the Hub
+```
+
+## Why this helps
+
+Without usage data, the maintainers have no way to know which parts of the library matter to users. Telemetry lets us answer questions like:
+
+- Which trainers are widely adopted, and which can be deprecated safely?
+- Which model architectures are most often fine-tuned with TRL, so we can prioritize their support?
+- What hardware configurations are users running on, so we can test and optimize for them?
+
+If you find TRL useful, leaving telemetry enabled is a low-cost way to help us make it better.

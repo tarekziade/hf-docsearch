@@ -1,0 +1,460 @@
+"""hf docs: search and read huggingface.co/docs (and the Hub) from an agent's shell.
+
+Principles:
+  * search returns pointers (ids), read returns the exact Markdown, never a summary;
+  * docs match the library versions installed in the project's environment;
+  * every list says how much it left out, every cut says where it cut, a miss says so.
+"""
+
+from __future__ import annotations
+
+import argparse
+import difflib
+import json
+import re
+import sys
+
+from . import __version__, hub, net
+from .env import detect
+from .index import Resolved, available_libs, connect, ensure, resolve
+from .search import search as run_search
+
+DEFAULT_LIBS = ["transformers", "huggingface_hub", "datasets", "trl", "peft", "accelerate", "diffusers"]
+ALWAYS = ["hub"]  # the Hub docs are unversioned and relevant to every project
+
+AGENT_INSTRUCTIONS = """\
+## Hugging Face docs
+
+Do not answer Hugging Face API questions (transformers, trl, peft, datasets, diffusers,
+huggingface_hub, the Hub, ...) from memory: these APIs move fast. Look them up:
+
+    hf docs search "<what you need>"          # ranked section ids, for the versions installed here
+    hf docs read <id>                         # the exact Markdown of that section
+    hf docs read <lib>/<page> --toc           # a page's sections and their sizes
+
+Results say how many matches exist ("showing 5 of 37") and reads say where they were cut;
+follow the printed `next:` / `continue:` commands instead of guessing URLs.
+"""
+
+
+# ---------------------------------------------------------------- library selection
+
+
+def parse_lib_args(values: list[str]) -> dict[str, str | None]:
+    out: dict[str, str | None] = {}
+    for v in values:
+        for item in v.split(","):
+            item = item.strip()
+            if not item:
+                continue
+            name, ver = (re.split(r"==|@", item, maxsplit=1) + [""])[:2]
+            out[name.strip()] = ver.strip() or None
+    return out
+
+
+def select(db, args) -> tuple[list[Resolved], str, list[str]]:
+    env = detect(explicit=args.venv)
+    notes: list[str] = []
+    wanted: dict[str, tuple[str | None, str | None]] = {}  # lib -> (installed, pinned)
+    explicit = parse_lib_args(args.lib or [])
+    if explicit:
+        for lib, ver in explicit.items():
+            wanted[lib] = (env.packages.get(lib), ver)
+        origin = f"--lib; versions from {env.source}" if env.found else "--lib"
+    else:
+        if args.all_libs:
+            for d in available_libs():
+                wanted[d["id"]] = (env.packages.get(d["id"]), None)
+        elif env.packages:
+            for lib, ver in env.packages.items():
+                wanted[lib] = (ver, None)
+        else:
+            for lib in DEFAULT_LIBS:
+                wanted[lib] = (None, None)
+            notes.append(
+                "no Python environment with HF libraries found here: latest docs of the default libraries "
+                "(run from the project folder, or pass --venv PATH or --lib transformers==X)"
+            )
+        for lib in ALWAYS:
+            wanted.setdefault(lib, (None, None))
+        origin = f"detected from {env.source}" if env.packages else "defaults"
+    resolved = []
+    for lib, (installed, pinned) in wanted.items():
+        try:
+            r = resolve(db, lib, installed, pinned)
+        except net.NotFound:
+            notes.append(f"{lib}: no llms.txt under huggingface.co/docs/{lib}; skipped")
+            continue
+        if r.note:
+            notes.append(r.note)
+        resolved.append(r)
+    for r in resolved:
+        try:
+            ensure(db, r, refresh=getattr(args, "refresh", False))
+        except Exception as e:
+            notes.append(f"{r.label}: could not index ({type(e).__name__}: {e})")
+    return resolved, origin, notes
+
+
+# ---------------------------------------------------------------- output helpers
+
+
+def kb(n: int) -> str:
+    return f"{n / 1024:.1f} KB" if n >= 1024 else f"{n} B"
+
+
+class Budget:
+    """Accumulates output blocks up to --max-chars, and remembers what it dropped."""
+
+    def __init__(self, max_chars: int | None):
+        self.max = max_chars
+        self.parts: list[str] = []
+        self.used = 0
+        self.dropped = 0
+
+    def add(self, block: str, reserve: int = 160) -> bool:
+        if self.max is not None and self.used + len(block) + reserve > self.max:
+            self.dropped += 1
+            return False
+        self.parts.append(block)
+        self.used += len(block)
+        return True
+
+    def text(self) -> str:
+        return "".join(self.parts)
+
+
+def display_id(key: str, ref: str, default_keys: set[str]) -> str:
+    lib, _, ver = key.partition("@")
+    if key in default_keys or ver == "latest":
+        return f"{lib}/{ref}"
+    return f"{lib}@{ver.lstrip('v')}/{ref}"
+
+
+# ---------------------------------------------------------------- commands
+
+
+def cmd_search(args) -> int:
+    db = connect()
+    resolved, origin, notes = select(db, args)
+    keys = [r.key for r in resolved]
+    res = run_search(db, args.query, keys, args.limit, args.page) if "docs" in args.scope else None
+    hub_kinds = [k for k in hub.KINDS if k in args.scope]
+    hub_res = hub.search(args.query, hub_kinds, args.hub_limit) if hub_kinds else []
+    labels = {r.key: r.label for r in resolved}
+    default_keys = {r.key for r in resolved if not r.pinned}  # ids `read` resolves the same way
+
+    if args.json:
+        out = {
+            "query": args.query,
+            "libraries": [
+                {"lib": r.lib, "docs_version": r.version, "installed": r.installed, "latest": r.latest}
+                for r in resolved
+            ],
+            "origin": origin,
+            "notes": notes,
+        }
+        if res:
+            out["docs"] = {
+                "terms": res.terms,
+                "total": res.total,
+                "total_matching_all_terms": res.total_all,
+                "page": args.page,
+                "results": [
+                    {
+                        "id": display_id(h.key, h.ref, default_keys),
+                        "library": labels.get(h.key, h.key),
+                        "title": h.hpath or h.title,
+                        "url": h.url,
+                        "chars": h.size,
+                        "snippet": h.snippet,
+                        "missing_terms": h.missing,
+                        "mentions_deprecation": h.deprecated,
+                    }
+                    for h in res.hits
+                ],
+                "suggestions": res.suggestions,
+                "matches_in_other_indexed_libraries": res.elsewhere,
+            }
+        out["hub"] = [
+            {
+                "kind": h.kind,
+                "results": [{"id": x.id, "info": x.line} for x in h.hits],
+                "more": h.more,
+                "error": h.error,
+            }
+            for h in hub_res
+        ]
+        print(json.dumps(out, indent=1, ensure_ascii=False))
+        return 0
+
+    b = Budget(args.max_chars)
+    b.add(" · ".join(r.label for r in resolved) + f"   ({origin})\n", reserve=0)
+    for n in notes:
+        b.add(f"note: {n}\n", reserve=0)
+    if res is not None:
+        b.add("\n", reserve=0)
+        if res.total == 0:
+            b.add(f"no docs section matches any of: {' '.join(res.terms)}\n", reserve=0)
+            for s in res.suggestions:
+                b.add(f"  did you mean: {s}\n", reserve=0)
+            if res.elsewhere:
+                b.add(
+                    "  matches in other indexed docs: "
+                    + ", ".join(f"{k} ({n})" for k, n in res.elsewhere.items())
+                    + "\n"
+                )
+            b.add("  try: fewer or different words · --all-libs · --lib <name> · --scope models,papers\n")
+        elif len(res.terms) > 1 and res.total_all == 0:
+            b.add(f"no section matches all of: {' '.join(res.terms)} · best partial matches:\n", reserve=0)
+        start = args.limit * (args.page - 1)
+        for i, h in enumerate(res.hits, start + 1):
+            hid = display_id(h.key, h.ref, default_keys)
+            lib_tag = labels.get(h.key, h.key).split(" (")[0]
+            block = f"{i:>2} {hid}   [{lib_tag}]  {kb(h.size)}\n"
+            if h.hpath:
+                block += f"   § {h.hpath}\n"
+            block += f"   {h.snippet[:220]}\n"
+            if h.missing:
+                block += f"   (partial: no '{' '.join(h.missing)}')\n"
+            if h.deprecated:
+                block += "   ⚠ this section mentions a deprecation\n"
+            if not b.add(block):
+                break
+        if res.total:
+            shown_to = start + len(res.hits) - b.dropped
+            if len(res.terms) > 1 and res.total_all == 0:
+                line = f"no section has all terms · showing {start + 1}–{shown_to} of {res.total} partial matches"
+            elif len(res.terms) > 1:
+                line = f"showing {start + 1}–{shown_to} of {res.total_all} matching all terms"
+                if res.total > res.total_all:
+                    line += f" (+{res.total - res.total_all} partial)"
+            else:
+                line = f"showing {start + 1}–{shown_to} of {res.total}"
+            if b.dropped:
+                line += f" · {b.dropped} cut by --max-chars"
+            if shown_to < res.total:
+                line += f" · next: --page {args.page + 1}"
+            b.add(line + " · read: hf docs read <id>\n", reserve=0)
+    for h in hub_res:
+        if h.error:
+            b.add(f"\n{h.kind}: unavailable ({h.error})\n", reserve=0)
+            continue
+        if not h.hits:
+            b.add(f"\n{h.kind}: none match '{args.query}'\n", reserve=0)
+            continue
+        block = f"\n{h.kind}:\n" + "".join(f"   {x.id}   {x.line}\n" for x in h.hits)
+        block += f"   {'more: --scope ' + h.kind + ' --hub-limit N' if h.more else 'no more'}\n"
+        if not b.add(block):
+            b.add(f"\n{h.kind}: {len(h.hits)} results cut by --max-chars\n", reserve=0)
+    sys.stdout.write(b.text())
+    return 0 if (res is None or res.total or any(h.hits for h in hub_res)) else 1
+
+
+def _find_page(db, lib: str, path: str, keys: list[str]):
+    for k in keys:
+        row = db.execute("SELECT * FROM pages WHERE key=? AND path=?", (k, path)).fetchone()
+        if row:
+            return row
+    return None
+
+
+def cmd_read(args) -> int:
+    ref = args.id
+    if re.match(r"^(model|dataset|space|paper):", ref):
+        try:
+            url, text = hub.read(ref)
+        except net.NotFound:
+            print(f"not found: {ref}", file=sys.stderr)
+            return 1
+        return emit(args, f"{ref} · {url}", text, ref)
+
+    m = re.match(r"^(?P<lib>[\w.\-]+)(?:@(?P<ver>[^/]+))?/(?P<path>[^#]+?)(?:\.md)?(?:#(?P<anchor>.*))?$", ref)
+    if not m:
+        print(f"bad id: {ref!r}; expected <lib>[@version]/<page>[#anchor] or model:/dataset:/space:/paper:<id>",
+              file=sys.stderr)  # fmt: skip
+        return 2
+    db = connect()
+    args.lib = [m["lib"] + (f"=={m['ver']}" if m["ver"] else "")]
+    args.all_libs = False
+    resolved, _, notes = select(db, args)
+    if not resolved:
+        print("\n".join(notes) or f"unknown library {m['lib']}", file=sys.stderr)
+        return 1
+    r = resolved[0]
+    page = _find_page(db, r.lib, m["path"], [r.key])
+    if page is None:
+        paths = [row["path"] for row in db.execute("SELECT path FROM pages WHERE key=?", (r.key,))]
+        close = difflib.get_close_matches(m["path"], paths, n=5, cutoff=0.5)
+        print(f"no page '{m['path']}' in {r.label} ({len(paths)} pages)", file=sys.stderr)
+        if close:
+            print("closest: " + ", ".join(f"{r.lib}/{c}" for c in close), file=sys.stderr)
+        return 1
+    secs = db.execute("SELECT * FROM sections WHERE page_id=? ORDER BY start", (page["id"],)).fetchall()
+    md = page["md"]
+    html = page["url"].removesuffix(".md")
+    if args.toc:
+        lines = [f"{r.label} · {m['path']} · {len(secs)} sections · {kb(len(md))} · {html}"]
+        for s in secs:
+            if s["level"] == 0:
+                continue
+            lines.append(f"{'  ' * (s['level'] - 1)}#{s['anchor']}  {s['title']}  ({kb(s['end_'] - s['start'])})")
+        print("\n".join(lines))
+        return 0
+    anchor = m["anchor"]
+    if anchor:
+        sec = next((s for s in secs if s["anchor"] == anchor), None)
+        if sec is None:
+            close = difflib.get_close_matches(anchor, [s["anchor"] for s in secs], n=5, cutoff=0.4)
+            print(f"no section #{anchor} in {r.lib}/{m['path']}; see: hf docs read {r.lib}/{m['path']} --toc",
+                  file=sys.stderr)  # fmt: skip
+            if close:
+                print("closest: " + ", ".join(f"#{c}" for c in close), file=sys.stderr)
+            return 1
+        text = md[sec["start"] : sec["end_"]]
+        html += f"#{anchor}"
+    else:
+        text = md
+    for n in notes:
+        print(f"note: {n}", file=sys.stderr)
+    return emit(args, f"{r.label} · {m['path']}{'#' + anchor if anchor else ''} · {html}", text, ref)
+
+
+def emit(args, header: str, text: str, ref: str) -> int:
+    total = len(text)
+    start = max(0, min(args.offset, total))
+    end = total
+    if args.max_chars is not None and total - start > args.max_chars:
+        end = start + args.max_chars
+        nl = text.rfind("\n", start, end)
+        if nl > start + args.max_chars // 2:
+            end = nl + 1
+    body = text[start:end]
+    if args.json:
+        print(json.dumps({"id": ref, "header": header, "start": start, "end": end, "total": total, "markdown": body},
+                         ensure_ascii=False))  # fmt: skip
+        return 0
+    print(f"<!-- {header} · chars {start}–{end} of {total} -->")
+    sys.stdout.write(body if body.endswith("\n") else body + "\n")
+    if end < total:
+        print(f"<!-- cut at char {end} of {total} · continue: hf docs read {ref} --offset {end}"
+              + (f" --max-chars {args.max_chars}" if args.max_chars else "") + " -->")  # fmt: skip
+    return 0
+
+
+def cmd_libs(args) -> int:
+    env = detect(explicit=args.venv)
+    db = connect()
+    print(f"environment: {env.source}" + (f" ({env.path})" if env.path and str(env.path) != env.source else ""))
+    for lib, v in sorted(env.packages.items()):
+        print(f"  {lib} {v}")
+    if not env.packages:
+        print("  (no HF libraries found)")
+    print("\nindexed:")
+    rows = db.execute("SELECT * FROM libs ORDER BY key").fetchall()
+    for r in rows:
+        print(f"  {r['key']:<32} {r['pages']:>5} pages  ({r['source']})")
+    if not rows:
+        print("  (nothing yet: the first search indexes what it needs)")
+    if args.available:
+        print("\navailable on huggingface.co/docs:")
+        print("  " + " ".join(d["id"] for d in available_libs()))
+    return 0
+
+
+def cmd_index(args) -> int:
+    db = connect()
+    resolved, _, notes = select(db, args)
+    for n in notes:
+        print(f"note: {n}", file=sys.stderr)
+    for r in resolved:
+        row = db.execute("SELECT pages, source FROM libs WHERE key=?", (r.key,)).fetchone()
+        print(f"{r.label:<40} {row['pages'] if row else 0:>5} pages" + (f"  ({row['source']})" if row else ""))
+    return 0
+
+
+def cmd_instructions(args) -> int:
+    sys.stdout.write(AGENT_INSTRUCTIONS)
+    return 0
+
+
+# ---------------------------------------------------------------- argparse
+
+
+def build_parser() -> argparse.ArgumentParser:
+    p = argparse.ArgumentParser(
+        prog="hf docs", description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter
+    )
+    p.add_argument("--version", action="version", version=f"hf-docs {__version__}")
+    sub = p.add_subparsers(dest="cmd")
+
+    def lib_opts(sp):
+        sp.add_argument(
+            "--lib",
+            action="append",
+            metavar="LIB[==VER]",
+            help="libraries to use (repeatable, comma-separated); default: those installed in the env",
+        )
+        sp.add_argument(
+            "--all-libs", action="store_true", help="every library on huggingface.co/docs (slow first time)"
+        )
+        sp.add_argument("--venv", metavar="PATH", help="project environment (default: $VIRTUAL_ENV, ./.venv, …)")
+        sp.add_argument("--refresh", action="store_true", help="re-fetch unversioned docs now")  # fmt: skip
+
+    s = sub.add_parser("search", help="ranked section ids for a query, across docs and the Hub")
+    s.add_argument("query")
+    lib_opts(s)
+    s.add_argument("-n", "--limit", type=int, default=5)
+    s.add_argument("--page", type=int, default=1)
+    s.add_argument(
+        "--scope",
+        default="docs,models,papers",
+        help="comma list of: docs, models, datasets, spaces, papers (default: docs,models,papers)",
+    )
+    s.add_argument("--hub-limit", type=int, default=3)
+    s.add_argument("--max-chars", type=int, default=4000, help="output budget (default 4000; 0 = unlimited)")
+    s.add_argument("--json", action="store_true")
+    s.set_defaults(func=cmd_search)
+
+    r = sub.add_parser("read", help="exact Markdown of a docs section/page, model card, dataset card or paper")
+    r.add_argument("id", help="trl/sft_trainer#train-adapters-with-peft · trl@1.19.0/sft_trainer · model:Qwen/Qwen3-8B")
+    r.add_argument("--toc", action="store_true", help="list the page's sections instead of reading it")
+    r.add_argument("--max-chars", type=int, default=12000, help="default 12000; 0 = unlimited")
+    r.add_argument("--offset", type=int, default=0, help="continue a cut read from this char")
+    r.add_argument("--venv", metavar="PATH")
+    r.add_argument("--json", action="store_true")
+    r.set_defaults(func=cmd_read, refresh=False)
+
+    lb = sub.add_parser("libs", help="what was detected in the environment and what is indexed")
+    lb.add_argument("--venv", metavar="PATH")
+    lb.add_argument("--available", action="store_true", help="also list every library on huggingface.co/docs")
+    lb.set_defaults(func=cmd_libs)
+
+    ix = sub.add_parser("index", help="build (or --refresh) the local index ahead of time")
+    lib_opts(ix)
+    ix.set_defaults(func=cmd_index)
+
+    ai = sub.add_parser("agent-instructions", help="print a snippet for AGENTS.md / CLAUDE.md")
+    ai.set_defaults(func=cmd_instructions)
+    return p
+
+
+def main(argv: list[str] | None = None) -> int:
+    p = build_parser()
+    args = p.parse_args(argv)
+    if not getattr(args, "func", None):
+        p.print_help()
+        print("\n" + AGENT_INSTRUCTIONS)
+        return 0
+    if hasattr(args, "scope"):
+        args.scope = [s.strip() for s in args.scope.split(",") if s.strip()]
+    if getattr(args, "max_chars", None) == 0:
+        args.max_chars = None
+    try:
+        return args.func(args)
+    except KeyboardInterrupt:
+        return 130
+
+
+if __name__ == "__main__":
+    sys.exit(main())

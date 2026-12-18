@@ -1,0 +1,189 @@
+"""Ranked section search over the local index. Never silent about what it left out."""
+
+from __future__ import annotations
+
+import difflib
+import re
+import sqlite3
+from dataclasses import dataclass, field
+
+STOP = {
+    "a", "an", "and", "are", "as", "at", "be", "by", "can", "do", "does", "for", "from", "how", "i",
+    "in", "is", "it", "my", "of", "on", "or", "the", "to", "use", "using", "what", "when", "with", "you",
+}  # fmt: skip
+PER_PAGE_CAP = 2  # sections from one page before the next page gets a turn
+
+
+def terms(query: str) -> list[str]:
+    """Words, plus dotted/underscored names kept whole as phrases: qwen3.8 -> "qwen3 8", peft_config -> "peft config".
+
+    The FTS tokenizer splits on '.' and '_', so searching qwen3.8 as two words would match every
+    qwen3 page and hide that no page mentions Qwen3.8 at all.
+    """
+    return list(display_terms(query))
+
+
+def display_terms(query: str) -> dict[str, str]:
+    """FTS phrase -> the form the user typed."""
+    found = re.findall(r"[A-Za-z0-9]+(?:[._\-][A-Za-z0-9]+)*", query)
+    pairs = [(" ".join(re.split(r"[._\-]", w.lower())), w) for w in found]
+    keep = [(t, w) for t, w in pairs if " " in t or (t not in STOP and len(t) > 1)]
+    return dict(keep or pairs)
+
+
+def fts_term(t: str) -> str:
+    """Words match as prefixes so `lora` finds `LoraConfig` and `sft` finds `SFTTrainer` (CamelCase is one token).
+
+    A phrase ending in a number stays exact: `qwen3.8` must not match `qwen3-80B`.
+    """
+    last = t.rsplit(" ", 1)[-1]
+    if len(last) >= 3 and not last.isdigit():
+        return f'"{t}"*'
+    return f'"{t}"'
+
+
+def _fts(ts: list[str], op: str) -> str:
+    return f" {op} ".join(fts_term(t) for t in ts)
+
+
+@dataclass
+class Hit:
+    section_id: int
+    key: str  # trl@v1.20.0
+    path: str  # sft_trainer
+    anchor: str
+    title: str
+    hpath: str
+    url: str
+    size: int  # chars `read` would return for this id
+    snippet: str
+    matched: list[str]
+    missing: list[str]
+    deprecated: bool
+
+    @property
+    def ref(self) -> str:
+        return self.path + (f"#{self.anchor}" if self.anchor else "")
+
+
+@dataclass
+class Result:
+    terms: list[str]
+    keys: list[str]
+    total: int  # sections matching at least one term
+    total_all: int  # sections matching every term
+    hits: list[Hit] = field(default_factory=list)
+    suggestions: list[str] = field(default_factory=list)
+    elsewhere: dict[str, int] = field(default_factory=dict)
+
+
+def _rows(db: sqlite3.Connection, match: str, keys: list[str]) -> list[sqlite3.Row]:
+    q = ",".join("?" * len(keys))
+    return db.execute(
+        f"""SELECT fts.rowid AS sid, fts.key AS key, bm25(fts, 0.0, 6.0, 1.0) AS score,
+                   snippet(fts, 2, '', '', '…', 18) AS snip
+            FROM fts WHERE fts MATCH ? AND fts.key IN ({q}) ORDER BY score""",
+        (match, *keys),
+    ).fetchall()
+
+
+def _has(db: sqlite3.Connection, sid: int, term: str) -> bool:
+    return db.execute("SELECT 1 FROM fts WHERE rowid=? AND fts MATCH ?", (sid, fts_term(term))).fetchone() is not None
+
+
+def clean_snippet(s: str) -> str:
+    s = re.sub(r"```\w*|^#+\s*|\s#+\s", " ", s)
+    return re.sub(r"\s+", " ", s).strip()
+
+
+def search(db: sqlite3.Connection, query: str, keys: list[str], limit: int, page: int = 1) -> Result:
+    shown = display_terms(query)
+    ts = list(shown)
+    res = Result([shown[t] for t in ts], keys, 0, 0)
+    if not ts or not keys:
+        return res
+    all_rows = _rows(db, _fts(ts, "AND"), keys)
+    res.total_all = len(all_rows)
+    ranked = list(all_rows)
+    if len(ts) > 1:
+        seen = {r["sid"] for r in all_rows}
+        partial = [r for r in _rows(db, _fts(ts, "OR"), keys) if r["sid"] not in seen]
+        # partial matches rank below full matches, then by how many terms they carry, then bm25
+        scored = []
+        for r in partial[:400]:
+            n = sum(_has(db, r["sid"], t) for t in ts)
+            scored.append((-n, r["score"], r))
+        scored.sort(key=lambda x: (x[0], x[1]))
+        ranked += [r for _, _, r in scored] + partial[400:]
+    res.total = len(ranked)
+
+    # diversity: at most PER_PAGE_CAP sections of one page before other pages get a turn
+    meta = {}
+    order, deferred, per_page = [], [], {}
+    need = limit * page
+    for r in ranked:
+        if len(order) >= need:
+            break
+        m = db.execute(
+            """SELECT s.page_id, s.anchor, s.title, s.hpath, s.start, s.end_, s.leaf_end, p.path, p.url, p.md
+               FROM sections s JOIN pages p ON p.id = s.page_id WHERE s.id=?""",
+            (r["sid"],),
+        ).fetchone()
+        meta[r["sid"]] = m
+        c = per_page.get(m["page_id"], 0)
+        if c >= PER_PAGE_CAP:
+            deferred.append(r)
+            continue
+        per_page[m["page_id"]] = c + 1
+        order.append(r)
+    order += deferred
+    for r in order[limit * (page - 1) : need]:
+        m = meta[r["sid"]]
+        leaf = m["md"][m["start"] : m["leaf_end"]]
+        matched = [t for t in ts if _has(db, r["sid"], t)]
+        res.hits.append(
+            Hit(
+                r["sid"], r["key"], m["path"], m["anchor"], m["title"], m["hpath"],
+                m["url"].removesuffix(".md") + (f"#{m['anchor']}" if m["anchor"] else ""),
+                m["end_"] - m["start"],
+                clean_snippet(r["snip"]),
+                [shown[t] for t in matched], [shown[t] for t in ts if t not in matched],
+                bool(re.search(r"\bdeprecat", leaf, re.I)),
+            )
+        )  # fmt: skip
+
+    if res.total == 0:
+        res.suggestions = suggest(db, ts)
+        res.elsewhere = elsewhere(db, ts, keys)
+    return res
+
+
+def suggest(db: sqlite3.Connection, ts: list[str]) -> list[str]:
+    db.execute("CREATE VIRTUAL TABLE IF NOT EXISTS temp.vocab USING fts5vocab(main, fts, 'row')")
+    out = []
+    for t in ts:
+        if " " in t:
+            continue  # phrases: the per-word check below would be misleading
+        if db.execute("SELECT 1 FROM temp.vocab WHERE term=?", (t,)).fetchone():
+            continue
+        cands = [
+            r[0]
+            for r in db.execute(
+                "SELECT term FROM temp.vocab WHERE term >= ? AND term < ? ORDER BY doc DESC LIMIT 2000",
+                (t[:2], t[:2] + "\uffff"),
+            )
+        ]
+        close = difflib.get_close_matches(t, cands, n=3, cutoff=0.75)
+        if close:
+            out.append(f"{t} → {', '.join(close)}")
+    return out
+
+
+def elsewhere(db: sqlite3.Connection, ts: list[str], keys: list[str]) -> dict[str, int]:
+    others = [r["key"] for r in db.execute("SELECT key FROM libs") if r["key"] not in keys]
+    found = {}
+    for k in others:
+        n = db.execute("SELECT count(*) FROM fts WHERE fts MATCH ? AND key=?", (_fts(ts, "AND"), k)).fetchone()[0]
+        if n:
+            found[k] = n
+    return found
