@@ -227,7 +227,8 @@ def build(db: sqlite3.Connection, r: Resolved, etag: str | None = None) -> None:
             except net.NotFound:
                 return u, None
 
-        with ThreadPoolExecutor(16) as ex:
+        # more workers trip huggingface.co's per-IP rate limit (a 5-minute penalty)
+        with ThreadPoolExecutor(4) as ex:
             for u, t in ex.map(fetch, [p.url for p in missing]):
                 if t is not None:
                     texts[u] = t

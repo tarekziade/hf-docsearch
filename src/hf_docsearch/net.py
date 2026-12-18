@@ -6,6 +6,7 @@ import json
 import os
 import re
 import sys
+import threading
 import time
 import urllib.error
 import urllib.request
@@ -57,6 +58,16 @@ class NotModified(Exception):
 RETRIES = 5
 MIN_INTERVAL = float(os.environ.get("HF_DOCSEARCH_MIN_INTERVAL", "0"))  # seconds between requests (the daily job paces)
 _last_request = 0.0
+_pace_lock = threading.Lock()
+
+
+def _pace() -> None:
+    """Space requests MIN_INTERVAL apart across threads (each caller reserves its own slot)."""
+    global _last_request
+    with _pace_lock:
+        slot = max(time.time(), _last_request + MIN_INTERVAL)
+        _last_request = slot
+    time.sleep(max(0.0, slot - time.time()))
 
 
 def _retry_after(e: urllib.error.HTTPError, attempt: int) -> float:
@@ -88,11 +99,9 @@ def get(
     if etag:
         headers["If-None-Match"] = etag
     req = urllib.request.Request(url, headers=headers)
-    global _last_request
     for attempt in range(RETRIES + 1):
         if MIN_INTERVAL:
-            time.sleep(max(0.0, _last_request + MIN_INTERVAL - time.time()))
-            _last_request = time.time()
+            _pace()
         try:
             with urllib.request.urlopen(req, timeout=timeout) as r:
                 ctype = r.headers.get("Content-Type", "")
