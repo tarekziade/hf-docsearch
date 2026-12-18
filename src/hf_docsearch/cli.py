@@ -57,7 +57,9 @@ def parse_lib_args(values: list[str]) -> dict[tuple[str, str | None], None]:
     return out
 
 
-def select(db, args, use_env: bool = True, use_shards: bool = True) -> tuple[list[Resolved], str, list[str]]:
+def select(
+    db, args, use_env: bool = True, use_shards: bool = True, skip: set[str] | None = None
+) -> tuple[list[Resolved], str, list[str]]:
     env = detect(explicit=args.venv) if use_env else Env(source="--latest", path=None)
     notes: list[str] = []
     wanted: dict[tuple[str, str | None], str | None] = {}  # (lib, pinned) -> installed
@@ -95,6 +97,8 @@ def select(db, args, use_env: bool = True, use_shards: bool = True) -> tuple[lis
         if all(x.key != r.key for x in resolved):
             resolved.append(r)
     for r in resolved:
+        if skip and r.key in skip:
+            continue
         try:
             ensure(db, r, refresh=getattr(args, "refresh", False), use_shards=use_shards)
         except Exception as e:  # noqa: BLE001 - one library failing must not hide the others
@@ -403,11 +407,24 @@ def cmd_export(args) -> int:
     out = Path(args.out)
     out.mkdir(parents=True, exist_ok=True)
     db = connect()
-    resolved, _, notes = select(db, args, use_env=False, use_shards=False)  # always from the docs server
+    previous = {}
+    if args.previous:
+        try:
+            previous, _ = net.get_json(args.previous, timeout=60)
+        except net.NotFound:
+            print(f"note: no previous manifest at {args.previous}; starting a new one", file=sys.stderr)
+    # released docs never change: a vX.Y.Z already published is not fetched again (--rebuild to force)
+    published = {k for k in previous.get("shards", {}) if k.partition("@")[2].startswith("v") and not args.rebuild}
+    resolved, _, notes = select(db, args, use_env=False, use_shards=False, skip=published)  # docs server only
     for n in notes:
         print(f"note: {n}", file=sys.stderr)
     entries = {}
+    kept = [r.key for r in resolved if r.key in published]
+    if kept:
+        print(f"{len(kept)} released versions already published; not rebuilt")
     for r in resolved:
+        if r.key in published:
+            continue
         row = db.execute("SELECT pages FROM libs WHERE key=?", (r.key,)).fetchone()
         if row is None:
             continue  # failed to index; reported in notes
@@ -416,12 +433,6 @@ def cmd_export(args) -> int:
             continue  # an empty shard would look like a valid, empty index to clients
         entries[r.key] = e = shards.export(db, r.key, out)
         print(f"{r.key:<36} {e['pages']:>5} pages  {e['size'] / 1e6:6.2f} MB  {e['sha256'][:12]}")
-    previous = {}
-    if args.previous:
-        try:
-            previous, _ = net.get_json(args.previous, timeout=60)
-        except net.NotFound:
-            print(f"note: no previous manifest at {args.previous}; starting a new one", file=sys.stderr)
     m = shards.write_manifest(out, entries, previous)
     print(f"manifest: {len(m['shards'])} shards ({len(entries)} built now) -> {out / 'manifest.json'}")
     failed = [n for n in notes if "could not index" in n]
@@ -544,6 +555,7 @@ def build_parser() -> argparse.ArgumentParser:
     ex.add_argument("out", help="output folder, synced to the bucket afterwards")
     lib_opts(ex)
     ex.add_argument("--previous", metavar="URL", help="manifest to merge into (keeps older versions listed)")
+    ex.add_argument("--rebuild", action="store_true", help="rebuild released versions already in --previous")
     ex.set_defaults(func=cmd_export, venv=None)
 
     ai = sub.add_parser("agent-instructions", help="print a snippet for AGENTS.md / CLAUDE.md")
