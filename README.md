@@ -179,7 +179,40 @@ hf docsearch agent-instructions >> AGENTS.md                  # tell agents to u
 - Environment detection reads `*.dist-info` directories only. Lockfiles (`uv.lock`,
   `poetry.lock`) and Windows are not tested.
 
-Also see [davanstrien/hf-find](https://github.com/davanstrien/hf-find).
+## Compared with davanstrien/hf-find
+
+[davanstrien/hf-find](https://github.com/davanstrien/hf-find) (`hf find`) is semantic search
+over Hub **repos**: embeddings of a one-sentence summary of every model and dataset card
+(Qwen3-Embedding-0.6B, 256-d), served by a Space, with filters for task, license, language,
+parameter count, downloads and dates, plus `similar` and `trending`. `hf docsearch` searches
+library **docs** for the versions you have installed, and reads them back exactly. They overlap
+only on model search, where each is strong where the other is weak.
+
+Four model queries, top 6 of each (2026-12-18; hf-find through its backend API with default
+options, so without the CLI's near-duplicate collapse):
+
+| Query | hf-find | hf-docsearch |
+|---|---|---|
+| `Qwen3.8` | no `Qwen/` repo: GGUF copies, `Qwen/Qwen3-8B` and `cuong1692001/Qwen3-8B_low` (it reads "Qwen3.8" as Qwen3-8B) | `Qwen/Qwen3.8-27B`, `Qwen/Qwen3.8-Flash-Next`, `Qwen/Qwen3.8-2.4T-A95B` first |
+| `Qwen3.8`, sorted by downloads | four GGUF copies, then `Qwen/Qwen3-8B` | (same) |
+| `Qwen3.8 27B base model for fine-tuning` | `magicworld7/qwen-404` (0 downloads), community copies; sorted by downloads, an AWQ INT4 copy first | nothing |
+| `code generation model for Rust` | relevant Rust coders (`Gemma-4-RUST-CODER-12B`, `Aroow-Rust-Coder-9B`, …) | nothing |
+| `small model for fill-in-the-middle code completion` | relevant FIM models (`Qwen2.5-Coder-1.5B-CodeFIM`, `fimmy-small-*`, JetBrains OpenCoder) | nothing |
+
+- **Names:** all three official Qwen3.8 repos are in hf-find's index (`/lookup` finds them) but
+  none reaches its top 6, with or without `hybrid=true` or `--sort-by downloads`: copies
+  out-download the original. `hf docsearch` re-ranks by the Hub's `base_model:` tags, which
+  every one of those GGUF copies carries, pointing at `Qwen/Qwen3.8-27B`.
+- **Descriptions:** `hf docsearch` model search is the Hub's substring match on repo ids, so a
+  sentence finds nothing. That is what hf-find is for.
+- **Other differences:** hf-find returns summaries and points to `hf models card` /
+  `hf datasets card`; `hf docsearch read model:<id>` returns the README. hf-find ships a
+  `SKILL.md`, detects agents (TSV on stdout, hints on stderr) and has an evaluation set with an
+  honest note on what recall against hand-picked ids can and cannot tell you. It depends on
+  httpx, typer and a private `huggingface_hub` module; `hf docsearch` has no dependencies.
+
+Use both: `hf docsearch` for docs and for a model you can name, `hf find` to discover models
+and datasets from a description.
 
 ## Development
 
