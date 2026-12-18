@@ -1,0 +1,30 @@
+# Daily: rebuild the prebuilt index shards and publish them to the public bucket.
+# Needs a repository secret HF_TOKEN with write access to the bucket.
+name: publish-index
+on:
+  schedule:
+    - cron: "17 4 * * *"
+  workflow_dispatch:
+env:
+  BUCKET: tarekziade/hf-docsearch-index
+jobs:
+  publish:
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+      - uses: astral-sh/setup-uv@v6
+      - run: uv venv -p 3.12 && uv pip install . "huggingface_hub>=1.18"
+      - name: Build shards (latest of every library, plus transformers main)
+        env:
+          HF_DOCSEARCH_CACHE: ${{ runner.temp }}/cache
+        run: |
+          PREV="https://huggingface.co/buckets/$BUCKET/resolve/manifest.json"
+          .venv/bin/hf-docsearch export out --all-libs --previous "$PREV"
+          .venv/bin/hf-docsearch export out --lib transformers==main --previous "file://$PWD/out/manifest.json"
+      - name: Upload shards, then the manifest that points at them
+        env:
+          HF_TOKEN: ${{ secrets.HF_TOKEN }}
+        run: |
+          .venv/bin/hf buckets sync out hf://buckets/$BUCKET --exclude manifest.json
+          .venv/bin/hf buckets cp out/manifest.json hf://buckets/$BUCKET/manifest.json

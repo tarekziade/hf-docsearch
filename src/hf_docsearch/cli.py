@@ -1,4 +1,4 @@
-"""hf docs: search and read huggingface.co/docs (and the Hub) from an agent's shell.
+"""hf docsearch: search and read huggingface.co/docs (and the Hub) from an agent's shell.
 
 Principles:
   * search returns pointers (ids), read returns the exact Markdown, never a summary;
@@ -13,9 +13,11 @@ import difflib
 import json
 import re
 import sys
+from pathlib import Path
 
-from . import __version__, hub, net
-from .env import detect
+from . import __version__, hub, net, shards
+from .env import Env, detect
+from .grep import grep as run_grep
 from .index import Resolved, available_libs, connect, ensure, resolve
 from .search import search as run_search
 
@@ -28,9 +30,10 @@ AGENT_INSTRUCTIONS = """\
 Do not answer Hugging Face API questions (transformers, trl, peft, datasets, diffusers,
 huggingface_hub, the Hub, ...) from memory: these APIs move fast. Look them up:
 
-    hf docs search "<what you need>"          # ranked section ids, for the versions installed here
-    hf docs read <id>                         # the exact Markdown of that section
-    hf docs read <lib>/<page> --toc           # a page's sections and their sizes
+    hf docsearch search "<what you need>"          # ranked section ids, for the versions installed here
+    hf docsearch read <id>                         # the exact Markdown of that section
+    hf docsearch read <lib>/<page> --toc           # a page's sections and their sizes
+    hf docsearch grep '<regex>'                    # exact patterns (argument names, error messages)
 
 Results say how many matches exist ("showing 5 of 37") and reads say where they were cut;
 follow the printed `next:` / `continue:` commands instead of guessing URLs.
@@ -40,46 +43,47 @@ follow the printed `next:` / `continue:` commands instead of guessing URLs.
 # ---------------------------------------------------------------- library selection
 
 
-def parse_lib_args(values: list[str]) -> dict[str, str | None]:
-    out: dict[str, str | None] = {}
+def parse_lib_args(values: list[str]) -> dict[tuple[str, str | None], None]:
+    """Ordered (lib, pinned version) pairs: `trl,trl==1.19.0` asks for two versions of trl."""
+    out: dict[tuple[str, str | None], None] = {}
     for v in values:
         for item in v.split(","):
             item = item.strip()
             if not item:
                 continue
             name, ver = (re.split(r"==|@", item, maxsplit=1) + [""])[:2]
-            out[name.strip()] = ver.strip() or None
+            out[(name.strip(), ver.strip() or None)] = None
     return out
 
 
-def select(db, args) -> tuple[list[Resolved], str, list[str]]:
-    env = detect(explicit=args.venv)
+def select(db, args, use_env: bool = True, use_shards: bool = True) -> tuple[list[Resolved], str, list[str]]:
+    env = detect(explicit=args.venv) if use_env else Env(source="--latest", path=None)
     notes: list[str] = []
-    wanted: dict[str, tuple[str | None, str | None]] = {}  # lib -> (installed, pinned)
+    wanted: dict[tuple[str, str | None], str | None] = {}  # (lib, pinned) -> installed
     explicit = parse_lib_args(args.lib or [])
     if explicit:
-        for lib, ver in explicit.items():
-            wanted[lib] = (env.packages.get(lib), ver)
+        for lib, ver in explicit:
+            wanted[(lib, ver)] = env.packages.get(lib)
         origin = f"--lib; versions from {env.source}" if env.found else "--lib"
     else:
         if args.all_libs:
             for d in available_libs():
-                wanted[d["id"]] = (env.packages.get(d["id"]), None)
+                wanted[(d["id"], None)] = env.packages.get(d["id"])
         elif env.packages:
             for lib, ver in env.packages.items():
-                wanted[lib] = (ver, None)
+                wanted[(lib, None)] = ver
         else:
             for lib in DEFAULT_LIBS:
-                wanted[lib] = (None, None)
+                wanted[(lib, None)] = None
             notes.append(
                 "no Python environment with HF libraries found here: latest docs of the default libraries "
                 "(run from the project folder, or pass --venv PATH or --lib transformers==X)"
             )
         for lib in ALWAYS:
-            wanted.setdefault(lib, (None, None))
+            wanted.setdefault((lib, None), None)
         origin = f"detected from {env.source}" if env.packages else "defaults"
     resolved = []
-    for lib, (installed, pinned) in wanted.items():
+    for (lib, pinned), installed in wanted.items():
         try:
             r = resolve(db, lib, installed, pinned)
         except net.NotFound:
@@ -87,11 +91,12 @@ def select(db, args) -> tuple[list[Resolved], str, list[str]]:
             continue
         if r.note:
             notes.append(r.note)
-        resolved.append(r)
+        if all(x.key != r.key for x in resolved):
+            resolved.append(r)
     for r in resolved:
         try:
-            ensure(db, r, refresh=getattr(args, "refresh", False))
-        except Exception as e:
+            ensure(db, r, refresh=getattr(args, "refresh", False), use_shards=use_shards)
+        except Exception as e:  # noqa: BLE001 - one library failing must not hide the others
             notes.append(f"{r.label}: could not index ({type(e).__name__}: {e})")
     return resolved, origin, notes
 
@@ -235,7 +240,7 @@ def cmd_search(args) -> int:
                 line += f" · {b.dropped} cut by --max-chars"
             if shown_to < res.total:
                 line += f" · next: --page {args.page + 1}"
-            b.add(line + " · read: hf docs read <id>\n", reserve=0)
+            b.add(line + " · read: hf docsearch read <id>\n", reserve=0)
     for h in hub_res:
         if h.error:
             b.add(f"\n{h.kind}: unavailable ({h.error})\n", reserve=0)
@@ -306,7 +311,7 @@ def cmd_read(args) -> int:
         sec = next((s for s in secs if s["anchor"] == anchor), None)
         if sec is None:
             close = difflib.get_close_matches(anchor, [s["anchor"] for s in secs], n=5, cutoff=0.4)
-            print(f"no section #{anchor} in {r.lib}/{m['path']}; see: hf docs read {r.lib}/{m['path']} --toc",
+            print(f"no section #{anchor} in {r.lib}/{m['path']}; see: hf docsearch read {r.lib}/{m['path']} --toc",
                   file=sys.stderr)  # fmt: skip
             if close:
                 print("closest: " + ", ".join(f"#{c}" for c in close), file=sys.stderr)
@@ -337,9 +342,84 @@ def emit(args, header: str, text: str, ref: str) -> int:
     print(f"<!-- {header} · chars {start}–{end} of {total} -->")
     sys.stdout.write(body if body.endswith("\n") else body + "\n")
     if end < total:
-        print(f"<!-- cut at char {end} of {total} · continue: hf docs read {ref} --offset {end}"
+        print(f"<!-- cut at char {end} of {total} · continue: hf docsearch read {ref} --offset {end}"
               + (f" --max-chars {args.max_chars}" if args.max_chars else "") + " -->")  # fmt: skip
     return 0
+
+
+def cmd_grep(args) -> int:
+    try:
+        pattern = re.compile(args.pattern, re.IGNORECASE if args.ignore_case else 0)
+    except re.error as e:
+        print(f"bad regex: {e}", file=sys.stderr)
+        return 2
+    db = connect()
+    resolved, origin, notes = select(db, args)
+    keys = [r.key for r in resolved]
+    default_keys = {r.key for r in resolved if not r.pinned}
+    res = run_grep(db, pattern, keys, args.limit, args.page)
+    if args.json:
+        print(json.dumps({
+            "pattern": args.pattern, "libraries": [r.key for r in resolved], "notes": notes,
+            "total_lines": res.total, "sections": res.sections, "pages": res.pages,
+            "scan_truncated": res.truncated_scan,
+            "results": [{"id": display_id(h.key, h.ref, default_keys), "line": h.line_no, "text": h.line}
+                        for h in res.hits],
+        }, indent=1, ensure_ascii=False))  # fmt: skip
+        return 0 if res.total else 1
+    b = Budget(args.max_chars)
+    b.add(" · ".join(r.label for r in resolved) + f"   ({origin})\n", reserve=0)
+    for n in notes:
+        b.add(f"note: {n}\n", reserve=0)
+    if not res.total:
+        b.add(
+            f"\nno line matches /{args.pattern}/"
+            + ("" if args.ignore_case else " (case-sensitive; -i to ignore case)")
+            + "\n",
+            reserve=0,
+        )
+        sys.stdout.write(b.text())
+        return 1
+    b.add("\n", reserve=0)
+    start = args.limit * (args.page - 1)
+    for i, h in enumerate(res.hits, start + 1):
+        if not b.add(f"{i:>3} {display_id(h.key, h.ref, default_keys)}  L{h.line_no}: {h.line[:200]}\n"):
+            break
+    shown_to = start + len(res.hits) - b.dropped
+    more = "+" if res.truncated_scan else ""
+    line = f"showing {start + 1}–{shown_to} of {res.total}{more} lines in {res.sections} sections ({res.pages} pages)"
+    if b.dropped:
+        line += f" · {b.dropped} cut by --max-chars"
+    if shown_to < res.total:
+        line += f" · next: --page {args.page + 1}"
+    b.add(line + " · read: hf docsearch read <id>\n", reserve=0)
+    sys.stdout.write(b.text())
+    return 0
+
+
+def cmd_export(args) -> int:
+    """Build shards for the prebuilt-index bucket (the daily job runs this)."""
+    out = Path(args.out)
+    out.mkdir(parents=True, exist_ok=True)
+    db = connect()
+    resolved, _, notes = select(db, args, use_env=False, use_shards=False)  # always from the docs server
+    for n in notes:
+        print(f"note: {n}", file=sys.stderr)
+    entries = {}
+    for r in resolved:
+        if db.execute("SELECT 1 FROM libs WHERE key=?", (r.key,)).fetchone() is None:
+            continue  # failed to index; reported in notes
+        entries[r.key] = e = shards.export(db, r.key, out)
+        print(f"{r.key:<36} {e['pages']:>5} pages  {e['size'] / 1e6:6.2f} MB  {e['sha256'][:12]}")
+    previous = {}
+    if args.previous:
+        try:
+            previous, _ = net.get_json(args.previous, timeout=60)
+        except net.NotFound:
+            print(f"note: no previous manifest at {args.previous}; starting a new one", file=sys.stderr)
+    m = shards.write_manifest(out, entries, previous)
+    print(f"manifest: {len(m['shards'])} shards ({len(entries)} built now) -> {out / 'manifest.json'}")
+    return 0 if entries else 1
 
 
 def cmd_libs(args) -> int:
@@ -356,6 +436,11 @@ def cmd_libs(args) -> int:
         print(f"  {r['key']:<32} {r['pages']:>5} pages  ({r['source']})")
     if not rows:
         print("  (nothing yet: the first search indexes what it needs)")
+    b = shards.base()
+    print(f"\nprebuilt index: {b or 'disabled ($HF_DOCSEARCH_BUCKET is empty)'}")
+    if b:
+        print(f"  {len(shards.manifest(db).get('shards', {}))} shards listed")
+    print(f"cache: {net.cache_dir()}")
     if args.available:
         print("\navailable on huggingface.co/docs:")
         print("  " + " ".join(d["id"] for d in available_libs()))
@@ -383,9 +468,9 @@ def cmd_instructions(args) -> int:
 
 def build_parser() -> argparse.ArgumentParser:
     p = argparse.ArgumentParser(
-        prog="hf docs", description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter
+        prog="hf docsearch", description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter
     )
-    p.add_argument("--version", action="version", version=f"hf-docs {__version__}")
+    p.add_argument("--version", action="version", version=f"hf-docsearch {__version__}")
     sub = p.add_subparsers(dest="cmd")
 
     def lib_opts(sp):
@@ -433,6 +518,22 @@ def build_parser() -> argparse.ArgumentParser:
     ix = sub.add_parser("index", help="build (or --refresh) the local index ahead of time")
     lib_opts(ix)
     ix.set_defaults(func=cmd_index)
+
+    g = sub.add_parser("grep", help="regex over the exact Markdown; hits are section ids")
+    g.add_argument("pattern", help="Python regex, matched line by line")
+    lib_opts(g)
+    g.add_argument("-i", "--ignore-case", action="store_true")
+    g.add_argument("-n", "--limit", type=int, default=20)
+    g.add_argument("--page", type=int, default=1)
+    g.add_argument("--max-chars", type=int, default=4000, help="output budget (default 4000; 0 = unlimited)")
+    g.add_argument("--json", action="store_true")
+    g.set_defaults(func=cmd_grep)
+
+    ex = sub.add_parser("export", help="(maintainers) build prebuilt-index shards + manifest into a folder")
+    ex.add_argument("out", help="output folder, synced to the bucket afterwards")
+    lib_opts(ex)
+    ex.add_argument("--previous", metavar="URL", help="manifest to merge into (keeps older versions listed)")
+    ex.set_defaults(func=cmd_export, venv=None)
 
     ai = sub.add_parser("agent-instructions", help="print a snippet for AGENTS.md / CLAUDE.md")
     ai.set_defaults(func=cmd_instructions)

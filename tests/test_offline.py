@@ -4,8 +4,8 @@ from pathlib import Path
 
 import pytest
 
-from hf_docs import env, index, parse, search
-from hf_docs.index import Resolved
+from hf_docsearch import env, index, parse, search
+from hf_docsearch.index import Resolved
 
 FIXTURES = Path(__file__).parent / "fixtures"
 
@@ -123,7 +123,7 @@ def test_detect_env_none(tmp_path, monkeypatch):
 
 @pytest.fixture
 def db(tmp_path, monkeypatch):
-    monkeypatch.setenv("HF_DOCS_CACHE", str(tmp_path / "cache"))
+    monkeypatch.setenv("HF_DOCSEARCH_CACHE", str(tmp_path / "cache"))
     d = index.connect()
     r = Resolved("trl", "v1.20.0", "1.20.0", "v1.20.0")
     url = "https://huggingface.co/docs/trl/v1.20.0/sft_trainer.md"
@@ -169,3 +169,86 @@ def test_resolve_prerelease_goes_to_main(db, monkeypatch):
     assert r.version == "main" and "pre-release" in r.note
     r = index.resolve(db, "trl", "1.20.0")  # already indexed: no network
     assert r.version == "v1.20.0" and not r.note and not r.pinned
+
+
+# ---------------------------------------------------------------- prebuilt shards (idea from Wauplin/hf-docs)
+
+
+def _bucket(db, tmp_path, monkeypatch):
+    from hf_docsearch import shards
+
+    out = tmp_path / "bucket"
+    entry = shards.export(db, "trl@v1.20.0", out)
+    shards.write_manifest(out, {"trl@v1.20.0": entry}, {})
+    monkeypatch.setenv("HF_DOCSEARCH_BUCKET", f"file://{out}")
+    monkeypatch.setattr(index, "build", lambda *a, **k: pytest.fail("must not hit the docs server"))
+    return out, entry
+
+
+def test_shard_roundtrip_is_deterministic(db, tmp_path):
+    from hf_docsearch import shards
+
+    a = shards.export(db, "trl@v1.20.0", tmp_path / "a")
+    b = shards.export(db, "trl@v1.20.0", tmp_path / "b")
+    assert a["sha256"] == b["sha256"] and a["pages"] == 2
+    pages, texts, source = shards.decode((tmp_path / "a" / a["file"]).read_bytes())
+    assert [p.path for p in pages] == ["sft_trainer", "chat_templates"]
+    assert texts[pages[0].url] == PAGE and source == "test"
+
+
+def test_ensure_pulls_shard_then_skips_unchanged(db, tmp_path, monkeypatch):
+    _, entry = _bucket(db, tmp_path, monkeypatch)
+    r = Resolved("trl", "v1.20.0", None, "v1.20.0")
+    db.execute("DELETE FROM libs")  # force a pull
+    index.ensure(db, r)
+    row = db.execute("SELECT source, sha256 FROM libs WHERE key=?", (r.key,)).fetchone()
+    assert row["source"] == "shard:test" and row["sha256"] == entry["sha256"]
+    assert search.search(db, "peft lora", [r.key], 5).hits  # searchable
+
+    from hf_docsearch import shards
+
+    monkeypatch.setattr(shards, "fetch", lambda e: pytest.fail("unchanged shard re-downloaded"))
+    index.ensure(db, r, refresh=True)  # same sha256: just touch
+
+
+def test_corrupt_shard_falls_back_to_docs(db, tmp_path, monkeypatch):
+    out, entry = _bucket(db, tmp_path, monkeypatch)
+    (out / entry["file"]).write_bytes(b"tampered")
+    built = []
+    monkeypatch.setattr(index, "build", lambda db, r, etag=None: built.append(r.key))
+    db.execute("DELETE FROM libs")
+    index.ensure(db, Resolved("trl", "v1.20.0", None, "v1.20.0"))
+    assert built == ["trl@v1.20.0"]
+
+
+def test_unversioned_docs_not_modified_skips_download(db, monkeypatch):
+    from hf_docsearch import net
+
+    r = Resolved("hub", "latest", None, None)
+    index.store(db, r, [], {}, "llms-full", etag='W/"abc"')
+    monkeypatch.setenv("HF_DOCSEARCH_BUCKET", "")
+    seen = {}
+
+    def fake_get(url, **kw):
+        if url.endswith("llms.txt"):
+            return b"# Hub\n", {}
+        seen["etag"] = kw.get("etag")
+        raise net.NotModified(url)
+
+    monkeypatch.setattr(net, "get", fake_get)
+    monkeypatch.setattr(net, "get_text", lambda url, **kw: fake_get(url, **kw)[0].decode())
+    index.build(db, r, etag='W/"abc"')
+    assert seen["etag"] == 'W/"abc"'
+
+
+def test_grep_reports_section_ids_and_counts(db):
+    import re
+
+    from hf_docsearch.grep import grep
+
+    res = grep(db, re.compile(r"peft_config="), ["trl@v1.20.0"], limit=10)
+    assert res.total == 1 and res.sections == 1
+    h = res.hits[0]
+    assert h.ref == "sft_trainer#train-adapters-with-peft" and "LoraConfig" in h.line
+    res = grep(db, re.compile(r"^##"), ["trl@v1.20.0"], limit=2)
+    assert res.total > 2 and len(res.hits) == 2  # counted past the page

@@ -1,8 +1,13 @@
 """Local, version-pinned index of huggingface.co/docs, in one SQLite file with FTS5.
 
-One (library, docs version) pair is fetched once from the docs' own llms.txt / llms-full.txt
-and kept: released versions never change, so they are never re-fetched. Unversioned docs
-(the Hub docs, `main`) are refreshed when older than a day.
+One (library, docs version) pair is fetched once and kept: released versions never change, so
+they are never re-fetched. Unversioned docs (the Hub docs, `main`) are re-checked after a day,
+and re-downloaded only when their content changed (shard sha256, or the docs server's ETag).
+
+Where pages come from, in order:
+  1. a prebuilt shard from the public bucket (see shards.py): ~5 MB gzipped for transformers;
+  2. the library's own llms-full.txt on huggingface.co/docs (30 MB for transformers);
+  3. one .md request per page, for versions published without llms-full.txt.
 """
 
 from __future__ import annotations
@@ -14,17 +19,19 @@ import time
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 
-from . import net
+from . import net, shards
 from .parse import clean_page, parse_llms_txt, sections, split_llms_full
 
 DAY = 24 * 3600
-SCHEMA_VERSION = 1
+SCHEMA_VERSION = 2
 
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS meta (k TEXT PRIMARY KEY, v TEXT);
 CREATE TABLE IF NOT EXISTS libs (
     key TEXT PRIMARY KEY,          -- trl@v1.20.0, hub@latest
-    lib TEXT, version TEXT, fetched_at REAL, pages INTEGER, source TEXT
+    lib TEXT, version TEXT, fetched_at REAL, pages INTEGER, source TEXT,
+    sha256 TEXT,                   -- of the shard it came from, if any
+    etag TEXT                      -- of llms-full.txt, if built from the docs server
 );
 CREATE TABLE IF NOT EXISTS latest (lib TEXT PRIMARY KEY, version TEXT, checked_at REAL);
 CREATE TABLE IF NOT EXISTS pages (
@@ -43,10 +50,15 @@ CREATE VIRTUAL TABLE IF NOT EXISTS fts USING fts5(
 
 
 def connect() -> sqlite3.Connection:
-    db = sqlite3.connect(net.cache_dir() / "index.sqlite3", timeout=60)
+    path = net.cache_dir() / "index.sqlite3"
+    db = sqlite3.connect(path, timeout=60)
     db.row_factory = sqlite3.Row
     db.executescript(SCHEMA)
     row = db.execute("SELECT v FROM meta WHERE k='schema'").fetchone()
+    if row is not None and row[0] != str(SCHEMA_VERSION):  # a cache: rebuild rather than migrate
+        db.close()
+        path.unlink()
+        return connect()
     if row is None:
         db.execute("INSERT INTO meta VALUES ('schema', ?)", (str(SCHEMA_VERSION),))
         db.commit()
@@ -144,29 +156,55 @@ def is_fresh(db: sqlite3.Connection, r: Resolved) -> bool:
     return time.time() - row["fetched_at"] < DAY
 
 
-def ensure(db: sqlite3.Connection, r: Resolved, refresh: bool = False) -> None:
+def touch(db: sqlite3.Connection, key: str) -> None:
+    with db:
+        db.execute("UPDATE libs SET fetched_at=? WHERE key=?", (time.time(), key))
+
+
+def ensure(db: sqlite3.Connection, r: Resolved, refresh: bool = False, use_shards: bool = True) -> None:
     if not refresh and is_fresh(db, r):
         return
-    build(db, r)
+    row = db.execute("SELECT sha256, etag FROM libs WHERE key=?", (r.key,)).fetchone()
+    entry = shards.lookup(db, r.key) if use_shards else None
+    if entry:
+        if row and row["sha256"] == entry["sha256"]:
+            touch(db, r.key)  # unchanged since we last pulled it
+            return
+        t0 = time.time()
+        log(f"hf-docsearch: indexing {r.label} from the prebuilt index ({entry['size'] / 1e6:.1f} MB) …")
+        try:
+            pages, texts, source = shards.fetch(entry)
+            n = store(db, r, pages, texts, f"shard:{source}", sha256=entry["sha256"])
+            log(f"hf-docsearch:   {n} pages in {time.time() - t0:.1f}s")
+            return
+        except Exception as e:  # noqa: BLE001 - fall back to the docs server, say why
+            log(f"hf-docsearch:   prebuilt shard unusable ({type(e).__name__}: {e}); using huggingface.co/docs")
+    build(db, r, etag=row["etag"] if row and not refresh else None)
 
 
-def build(db: sqlite3.Connection, r: Resolved) -> None:
+def build(db: sqlite3.Connection, r: Resolved, etag: str | None = None) -> None:
     base = f"/docs/{r.lib}" + ("" if r.version == "latest" else f"/{r.version}")
     t0 = time.time()
-    log(f"hf-docs: indexing {r.label} (one-time for this version) …")
+    log(f"hf-docsearch: indexing {r.label} from huggingface.co/docs …")
     pages, _, full_url = parse_llms_txt(net.get_text(f"{base}/llms.txt"))
     urls = {p.url for p in pages}
     texts: dict[str, str] = {}
     source = "pages"
+    new_etag = None
     try:
-        full = net.get_text(full_url or f"{base}/llms-full.txt", timeout=600)
-        texts = split_llms_full(full, urls)
+        body, hdrs = net.get(full_url or f"{base}/llms-full.txt", timeout=600, etag=etag)
+        texts = split_llms_full(body.decode("utf-8", errors="replace"), urls)
         source = "llms-full"
+        new_etag = hdrs.get("etag")
+    except net.NotModified:
+        touch(db, r.key)
+        log("hf-docsearch:   unchanged since the last download")
+        return
     except net.NotFound:
         pass
     missing = [p for p in pages if p.url not in texts]
     if missing:
-        log(f"hf-docs:   fetching {len(missing)} pages one by one")
+        log(f"hf-docsearch:   fetching {len(missing)} pages one by one")
 
         def fetch(u: str) -> tuple[str, str | None]:
             try:
@@ -179,13 +217,21 @@ def build(db: sqlite3.Connection, r: Resolved) -> None:
                 if t is not None:
                     texts[u] = t
 
-    n = store(db, r, pages, texts, source)
-    log(f"hf-docs:   {n}/{len(pages)} pages from {source} in {time.time() - t0:.1f}s")
+    n = store(db, r, pages, texts, source, etag=new_etag)
+    log(f"hf-docsearch:   {n}/{len(pages)} pages from {source} in {time.time() - t0:.1f}s")
     if n < len(pages):
-        log(f"hf-docs:   {len(pages) - n} pages listed in llms.txt could not be fetched")
+        log(f"hf-docsearch:   {len(pages) - n} pages listed in llms.txt could not be fetched")
 
 
-def store(db: sqlite3.Connection, r: Resolved, pages: list, texts: dict[str, str], source: str) -> int:
+def store(
+    db: sqlite3.Connection,
+    r: Resolved,
+    pages: list,
+    texts: dict[str, str],
+    source: str,
+    sha256: str | None = None,
+    etag: str | None = None,
+) -> int:
     with db:
         old = [row["id"] for row in db.execute("SELECT id FROM pages WHERE key=?", (r.key,))]
         if old:
@@ -219,7 +265,8 @@ def store(db: sqlite3.Connection, r: Resolved, pages: list, texts: dict[str, str
                     (cur.lastrowid, r.key, heading, md[s.start : s.leaf_end]),
                 )
         db.execute(
-            "INSERT OR REPLACE INTO libs VALUES (?,?,?,?,?,?)", (r.key, r.lib, r.version, time.time(), n, source)
+            "INSERT OR REPLACE INTO libs VALUES (?,?,?,?,?,?,?,?)",
+            (r.key, r.lib, r.version, time.time(), n, source, sha256, etag),
         )
     return n
 

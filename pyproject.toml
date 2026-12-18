@@ -3,9 +3,9 @@ requires = ["setuptools>=64"]
 build-backend = "setuptools.build_meta"
 
 [project]
-name = "hf-docs"
-version = "0.1.0"
-description = "Experimental: search and read huggingface.co/docs and the Hub from an agent's shell, for the library versions you have installed"
+name = "hf-docsearch"
+version = "0.2.0"
+description = "Experimental: search, grep and read huggingface.co/docs and the Hub from an agent's shell, for the library versions you have installed"
 readme = "README.md"
 requires-python = ">=3.10"
 license = { text = "Apache-2.0" }
@@ -15,7 +15,7 @@ dependencies = []
 dev = ["pytest", "ruff"]
 
 [project.scripts]
-hf-docs = "hf_docs.cli:main"
+hf-docsearch = "hf_docsearch.cli:main"
 
 [tool.setuptools.packages.find]
 where = ["src"]
