@@ -11,6 +11,7 @@ from __future__ import annotations
 import argparse
 import difflib
 import json
+import os
 import re
 import sys
 from pathlib import Path
@@ -423,7 +424,13 @@ def cmd_export(args) -> int:
             print(f"note: no previous manifest at {args.previous}; starting a new one", file=sys.stderr)
     m = shards.write_manifest(out, entries, previous)
     print(f"manifest: {len(m['shards'])} shards ({len(entries)} built now) -> {out / 'manifest.json'}")
-    return 0 if entries else 1
+    failed = [n for n in notes if "could not index" in n]
+    if failed and os.environ.get("GITHUB_ACTIONS"):
+        print(
+            f"::warning::{len(failed)} of {len(resolved)} libraries could not be indexed; their previous shards stay listed"
+        )
+    # a partial build still publishes: the manifest keeps every previous entry, so nothing is lost
+    return 0 if m["shards"] else 1
 
 
 def cmd_libs(args) -> int:

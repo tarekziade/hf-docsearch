@@ -4,6 +4,9 @@ from __future__ import annotations
 
 import json
 import os
+import re
+import sys
+import time
 import urllib.error
 import urllib.request
 from pathlib import Path
@@ -51,6 +54,22 @@ class NotModified(Exception):
     """A conditional request (If-None-Match) found the resource unchanged."""
 
 
+RETRIES = 5
+MIN_INTERVAL = float(os.environ.get("HF_DOCSEARCH_MIN_INTERVAL", "0"))  # seconds between requests (the daily job paces)
+_last_request = 0.0
+
+
+def _retry_after(e: urllib.error.HTTPError, attempt: int) -> float:
+    """Server-advised wait: Retry-After, else the reset in RateLimit ("...;r=0;t=37"), else exponential."""
+    ra = e.headers.get("Retry-After") if e.headers else None
+    if ra and ra.strip().isdigit():
+        return min(float(ra), 300.0)
+    m = re.search(r"\bt=(\d+)", (e.headers.get("RateLimit") or "") if e.headers else "")
+    if m:
+        return min(float(m[1]) + 1, 300.0)
+    return min(2.0 ** (attempt + 1), 60.0)
+
+
 def get(
     url: str, *, timeout: float = 60.0, auth: bool = False, etag: str | None = None
 ) -> tuple[bytes, dict[str, str]]:
@@ -62,23 +81,40 @@ def get(
         except FileNotFoundError:
             raise NotFound(url) from None
     headers = {"User-Agent": UA}
-    tok = token() if auth else None
+    # huggingface.co rate-limits anonymous clients per IP; a token (when there is one) raises the limit
+    tok = token() if (auth or url.startswith(BASE)) else None
     if tok:
         headers["Authorization"] = f"Bearer {tok}"
     if etag:
         headers["If-None-Match"] = etag
     req = urllib.request.Request(url, headers=headers)
-    try:
-        with urllib.request.urlopen(req, timeout=timeout) as r:
-            ctype = r.headers.get("Content-Type", "")
-            body = r.read()
-            hdrs = {k.lower(): v for k, v in r.headers.items()}
-    except urllib.error.HTTPError as e:
-        if e.code == 304:
-            raise NotModified(url) from None
-        if e.code == 404:
-            raise NotFound(url) from None
-        raise
+    global _last_request
+    for attempt in range(RETRIES + 1):
+        if MIN_INTERVAL:
+            time.sleep(max(0.0, _last_request + MIN_INTERVAL - time.time()))
+            _last_request = time.time()
+        try:
+            with urllib.request.urlopen(req, timeout=timeout) as r:
+                ctype = r.headers.get("Content-Type", "")
+                body = r.read()
+                hdrs = {k.lower(): v for k, v in r.headers.items()}
+            break
+        except urllib.error.HTTPError as e:
+            if e.code == 304:
+                raise NotModified(url) from None
+            if e.code == 404:
+                raise NotFound(url) from None
+            if e.code == 401 and tok and not auth and "Authorization" in headers:
+                # docs are public: a stale or narrowly scoped token must not break them
+                del headers["Authorization"]
+                req = urllib.request.Request(url, headers=headers)
+                continue
+            if e.code in (429, 502, 503, 504) and attempt < RETRIES:
+                wait = _retry_after(e, attempt)
+                print(f"hf-docsearch: HTTP {e.code} from {url.split('?')[0]}; retrying in {wait:.0f}s", file=sys.stderr)
+                time.sleep(wait)
+                continue
+            raise
     # huggingface.co answers some misses with an HTML 404 page
     if url.endswith((".txt", ".md")) and "text/html" in ctype:
         raise NotFound(url)

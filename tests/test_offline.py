@@ -265,3 +265,36 @@ def test_fix_doc_urls_rewrites_foreign_docs_id():
     assert full == "https://huggingface.co/docs/optimum-intel/main/llms-full.txt"
     ok = [parse.PageRef("T", "https://huggingface.co/docs/trl/v1.20.0/index.md", "index", "", "")]
     assert index.fix_doc_urls("trl", ok, None)[0][0].url.endswith("/trl/v1.20.0/index.md")
+
+
+def test_get_retries_429_then_drops_a_rejected_token(monkeypatch):
+    import io
+    import urllib.error
+
+    from hf_docsearch import net
+
+    calls = []
+
+    class Resp(io.BytesIO):
+        headers = {"Content-Type": "text/plain"}
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *a):
+            return False
+
+    def fake_urlopen(req, timeout):
+        calls.append(req.get_header("Authorization"))
+        if len(calls) == 1:
+            raise urllib.error.HTTPError(req.full_url, 429, "slow down", {"Retry-After": "0"}, None)
+        if len(calls) == 2:
+            raise urllib.error.HTTPError(req.full_url, 401, "bad token", {}, None)
+        return Resp(b"ok")
+
+    monkeypatch.setenv("HF_TOKEN", "hf_stale")
+    monkeypatch.setattr(net.urllib.request, "urlopen", fake_urlopen)
+    monkeypatch.setattr(net.time, "sleep", lambda s: None)
+    body, _ = net.get("/docs/trl/llms.txt")
+    assert body == b"ok"
+    assert calls == ["Bearer hf_stale", "Bearer hf_stale", None]

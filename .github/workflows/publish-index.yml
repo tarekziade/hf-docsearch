@@ -1,5 +1,6 @@
 # Daily: rebuild the prebuilt index shards and publish them to the public bucket.
-# Needs a repository secret HF_TOKEN with write access to the bucket.
+# Needs a repository secret HF_TOKEN with write access to the bucket. It is also sent with the
+# docs requests: huggingface.co rate-limits anonymous clients per IP, and runner IPs are shared.
 name: publish-index
 on:
   schedule:
@@ -10,14 +11,16 @@ env:
 jobs:
   publish:
     runs-on: ubuntu-latest
-    timeout-minutes: 60
+    timeout-minutes: 90
     steps:
-      - uses: actions/checkout@v4
-      - uses: astral-sh/setup-uv@v6
+      - uses: actions/checkout@v7
+      - uses: astral-sh/setup-uv@v10
       - run: uv venv -p 3.12 && uv pip install . "huggingface_hub>=1.18"
       - name: Build shards (latest of every library, plus transformers main)
         env:
+          HF_TOKEN: ${{ secrets.HF_TOKEN }}
           HF_DOCSEARCH_CACHE: ${{ runner.temp }}/cache
+          HF_DOCSEARCH_MIN_INTERVAL: "0.5"
         run: |
           PREV="https://huggingface.co/buckets/$BUCKET/resolve/manifest.json"
           .venv/bin/hf-docsearch export out --all-libs --previous "$PREV"
